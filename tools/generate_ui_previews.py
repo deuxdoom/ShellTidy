@@ -55,13 +55,13 @@ def combo(x, y, width, label):
 # All records below are invented names and paths. No registry or screenshot capture is used.
 # (name, type, status, enabled, path, extensions, description, checked, tone)
 MENUS = [
-    ("Legacy Preview", "셸 확장", "경로 없음", "사용", r"C:\OldApps\Preview\menu.dll", "*", "", True, "problem"),
-    ("OldViewer.exe", "연결 프로그램", "등록 없음", "", r"(등록 없음) Applications\OldViewer.exe", ".jpg .png", "", True, "problem"),
-    ("Aster View로 열기", "셸 메뉴", "확인 필요", "사용", r"D:\Apps\AsterView\viewer.exe", "*", "", False, "normal"),
-    ("Orbit Notes에 추가", "셸 메뉴", "정상", "사용 안 함", r"C:\Apps\OrbitNotes\notes.exe", "*", "Orbit Notes", False, "disabled"),
-    ("Cloud Sync 공유", "셸 확장", "정상", "사용", r"C:\Apps\CloudSync\shellext.dll", "*", "Cloud Sync Shell", False, "normal"),
-    ("Photo Tools", "최신 메뉴", "확인 필요", "사용", "ExplorerCommand · 조회 전용", ".jpg .png", "", False, "normal"),
-    ("열기", "셸 메뉴", "시스템 보호", "", r"C:\Windows\explorer.exe", "Folder", "Windows Explorer", None, "protected"),
+    ("Legacy Preview", "셸 확장", "경로 없음", "사용", r"C:\OldApps\Preview\menu.dll", "모든 파일", "", True, "problem"),
+    ("Old Viewer", "셸 확장", "등록 없음", "사용", "{3F08FA20-1558-4D53-B600-22111789BE40}", "폴더 배경", "", True, "problem"),
+    ("Photo Tools", "최신 메뉴", "확인 필요", "사용", "해석할 수 없음", ".jpg .png", "", False, "normal"),
+    ("Aster View로 열기", "셸 메뉴", "정상", "사용", r"D:\Apps\AsterView\viewer.exe", "모든 파일", "Aster View", False, "normal"),
+    ("Cloud Sync 공유", "셸 확장", "정상", "사용", r"C:\Apps\CloudSync\shellext.dll", "파일과 폴더", "Cloud Sync Shell", False, "normal"),
+    ("Orbit Notes에 추가", "셸 메뉴", "정상", "사용 안 함", r"C:\Apps\OrbitNotes\notes.exe", "폴더 배경", "Orbit Notes", False, "disabled"),
+    ("열기", "셸 메뉴", "시스템 보호", "", r"C:\Windows\explorer.exe", "폴더", "Windows Explorer", None, "protected"),
 ]
 
 
@@ -89,11 +89,12 @@ def frame(rows):
         name, label, opacity = item
         out += [icon(name, x, 60, 14, opacity), text(x + 18, 72, label, 11, "#1B1B1B" if opacity == 1 else "#A8A8A8")]
         x += 30 + len(label) * 11
-    out += [box(480, 56, 230, 22, "#FFFFFF", "#D0D0D0", 3), text(487, 71, "검색 (Ctrl+F)", 11, "#8A8A8A"),
-            combo(716, 56, 104, "모든 유형"), combo(826, 56, 108, "모든 상태")]
+    out += [checkbox(423, 61), text(442, 72, "정리 후보만 (2)", 11),
+            box(546, 56, 160, 22, "#FFFFFF", "#D0D0D0", 3), text(553, 71, "검색 (Ctrl+F)", 11, "#8A8A8A"),
+            combo(712, 56, 104, "우클릭 메뉴"), combo(822, 56, 112, "모든 상태")]
     out += [box(10, 86, 924, 424, "#FFFFFF", "#E0E0E0")]
     columns = [(10, "이름"), (170, "유형"), (256, "상태 ↑"), (330, "사용 여부"), (398, "명령 / 파일 경로"),
-               (704, "확장자"), (790, "설명")]
+               (665, "대상 / 확장자"), (790, "설명")]
     for x, label in columns:
         if x > 10:
             out.append(f'<path d="M{x} 87V108" stroke="#E5E5E5"/>')
@@ -107,19 +108,19 @@ def frame(rows):
         color = {"disabled": "#8A8A8A", "protected": "#707070"}.get(tone, "#1B1B1B")
         if checked is not None:
             out.append(checkbox(16, y + 7, checked))
-        values = [(36, name), (178, kind), (264, status), (338, enabled), (406, path), (712, exts), (798, desc)]
+        values = [(36, name), (178, kind), (264, status), (338, enabled), (406, path), (673, exts), (798, desc)]
         for vx, value in values:
             out.append(text(vx, y + 17, value, 11 if vx < 400 else 10.5, color))
     out += [box(10, 518, 924, 86, "#FFFFFF", "#E0E0E0")]
-    info = ["Legacy Preview  |  셸 확장  |  경로 없음  |  사용",
+    info = ["Legacy Preview  |  셸 확장  |  경로 없음  |  사용  |  모든 파일",
             r"명령: C:\OldApps\Preview\menu.dll",
             "Only the ContextMenuHandlers reference is removed; shared CLSID is preserved / 핸들러 참조만 삭제, CLSID 보존",
-            r"HKCU\Software\Classes\*\shellex\ContextMenuHandlers\LegacyPreview [key] [64-bit]"]
+            r"실행 파일: C:\OldApps\Preview\menu.dll"]
     for i, value in enumerate(info):
         out.append(text(20, 537 + i * 18, value, 10.5, "#323232"))
     checked = sum(1 for row in rows if row[7])
     out += ['<path d="M1 614H943" stroke="#E0E0E0"/>',
-            text(20, 632, f"표시 {len(rows)} / {len(rows)} · 경로 없음 1 · 등록 없음 1 · 사용 안 함 1 · 체크 {checked}",
+            text(20, 632, f"표시 {len(rows)}     체크 {checked}     경로 없음 1 · 등록 없음 1 · 사용 안 함 1",
                  11, "#606060")]
     return out
 

@@ -24,15 +24,27 @@ std::wstring popupSummary(const std::wstring &text, size_t maxChars, size_t maxL
 }
 bool eligible(const Entry &e, Action action)
 {
+    if (e.protectedItem)
+        return false;
     switch (action)
     {
     case Action::Delete:
-        return !e.protectedItem && !e.unsupported;
+        return !e.unsupported;
     case Action::Disable:
         return e.switchable && !e.disabled;
     default:
         return e.switchable && e.disabled;
     }
+}
+bool cleanupCandidate(const Entry &e)
+{
+    return (e.status == Status::Missing || e.status == Status::Orphan) && eligible(e, Action::Delete);
+}
+void checkCandidates(std::vector<Entry> &entries, const std::vector<size_t> &visible)
+{
+    for (auto i : visible)
+        if (i < entries.size())
+            entries[i].checked = cleanupCandidate(entries[i]);
 }
 std::vector<size_t> actionEntries(const std::vector<Entry> &entries, const std::vector<size_t> &visible,
                                   const std::vector<size_t> &selected, Action action)
@@ -40,15 +52,24 @@ std::vector<size_t> actionEntries(const std::vector<Entry> &entries, const std::
     // Checked rows hidden by the current search or filter are never acted on. Without a visible
     // checked row, the highlighted rows are used, as in list-oriented shell utilities.
     std::vector<size_t> out;
+    bool anyChecked = false;
     for (auto i : visible)
-        if (i < entries.size() && entries[i].checked && eligible(entries[i], action))
-            out.push_back(i);
-    bool anyChecked = std::any_of(visible.begin(), visible.end(),
-                                  [&](size_t i) { return i < entries.size() && entries[i].checked; });
-    if (!anyChecked)
-        for (auto i : selected)
-            if (i < entries.size() && eligible(entries[i], action))
+        if (i < entries.size() && entries[i].checked)
+        {
+            anyChecked = true;
+            if (eligible(entries[i], action))
                 out.push_back(i);
+        }
+    if (!anyChecked)
+    {
+        std::vector<bool> shown(entries.size());
+        for (auto i : visible)
+            if (i < shown.size())
+                shown[i] = true;
+        for (auto i : selected)
+            if (i < entries.size() && shown[i] && eligible(entries[i], action))
+                out.push_back(i);
+    }
     return out;
 }
 RECT centeredRect(const RECT &work, int width, int height)

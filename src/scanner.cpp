@@ -16,6 +16,7 @@ class Scanner
     std::map<std::wstring, FileState> states;
     std::map<std::wstring, std::pair<std::wstring, std::wstring>> versions;
     std::set<std::wstring> defaults, defaultPaths, uncertain, checkedChoices, blockedUser, blockedMachine;
+    std::set<std::wstring> packagedClasses;
     bool defaultsUncertain = false; // Only an unreadable association root protects every entry.
     std::wstring windows;
     std::wstring get(const Target &t)
@@ -85,19 +86,18 @@ class Scanner
     {
         if (!checkedChoices.insert(std::to_wstring(view) + L":" + lower(root) + L"\\" + lower(name)).second)
             return;
-        bool recorded = false, known = false;
+        bool recorded = false;
         try
         {
             for (const auto &key : {L"\\UserChoice", L"\\UserChoiceLatest\\ProgId"})
                 if (auto v = readValue({Hive::User, view, root + L"\\" + name + key, L"ProgId", false}))
                 {
                     recorded = true;
-                    auto prog = textValue(*v);
+                    auto prog = trim(textValue(*v));
                     if (!prog.empty())
-                    {
-                        known = true;
                         defaults.insert(lower(prog));
-                    }
+                    else
+                        uncertain.insert(lower(name));
                 }
             if (!roots.isolated && view == KEY_WOW64_64KEY)
             {
@@ -107,16 +107,11 @@ class Scanner
                         AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_PROGID, name.c_str(), nullptr, prog, &n)) &&
                     prog[0])
                 {
-                    known = true;
                     defaults.insert(lower(prog));
                 }
             }
             if (recorded || !extension)
-            {
-                if (recorded && !known)
-                    uncertain.insert(lower(name));
                 return;
-            }
             for (auto hive : {Hive::User, Hive::Machine})
                 if (auto v = readValue({hive, view, roots.classes + L"\\" + name, L"", false}))
                 {
@@ -174,9 +169,12 @@ class Scanner
         if (!isGuid(clsid))
             return;
         e.switchable = true;
-        e.switches = {{Hive::User, KEY_WOW64_64KEY, roots.blocked, clsid, false},
-                      {Hive::Machine, KEY_WOW64_64KEY, roots.blocked, clsid, false}};
-        e.disabled = blockedUser.contains(lower(clsid)) || blockedMachine.contains(lower(clsid));
+        bool user = blockedUser.contains(lower(clsid)), machine = blockedMachine.contains(lower(clsid));
+        e.disabled = user || machine;
+        if (!e.disabled || user)
+            e.switches.push_back({Hive::User, KEY_WOW64_64KEY, roots.blocked, clsid, false});
+        if (!e.disabled || machine)
+            e.switches.push_back({Hive::Machine, KEY_WOW64_64KEY, roots.blocked, clsid, false});
     }
     bool has(const Target &t)
     {
@@ -200,14 +198,17 @@ class Scanner
                 return true;
         return false;
     }
-    bool delegatedMenus(Hive hive, DWORD view, const std::wstring &appPath)
+    // Deleting an Applications parent must not remove other verbs or shell extensions as a side effect.
+    bool hasOtherMenus(Hive hive, DWORD view, const std::wstring &appPath)
     {
         try
         {
+            if (openKey({hive, view, appPath + L"\\shellex", L"", true}).h)
+                return true;
             for (const auto &verb : subkeys({hive, view, appPath + L"\\shell", L"", true}))
             {
                 auto path = appPath + L"\\shell\\" + verb;
-                if (has({hive, view, path, L"ExplorerCommandHandler", false}) ||
+                if (lower(verb) != L"open" || has({hive, view, path, L"ExplorerCommandHandler", false}) ||
                     has({hive, view, path, L"SubCommands", false}) ||
                     has({hive, view, path, L"ExtendedSubCommandsKey", false}) ||
                     has({hive, view, path + L"\\command", L"DelegateExecute", false}))
@@ -285,9 +286,11 @@ class Scanner
         auto t = canonicalTarget(original, roots);
         auto cmd = command(original.view, prog);
         // An Applications key is removed from its physical hive, even when HKCU shadows HKLM.
-        if (t.tree && lower(t.path) == lower(roots.classes + L"\\" + prog) &&
-            lower(prog).starts_with(L"applications\\"))
+        bool appTree = t.tree && lower(t.path) == lower(roots.classes + L"\\" + prog) &&
+                       lower(prog).starts_with(L"applications\\");
+        if (appTree)
             cmd = get({t.hive, original.view, t.path + L"\\shell\\open\\command", L"", false});
+        bool keepTree = appTree && hasOtherMenus(t.hive, original.view, t.path);
         auto exe = resolve(cmd);
         bool orphan = false;
         if (cmd.empty() && !registered(original.view, prog))
@@ -300,6 +303,9 @@ class Scanner
         // Only group references which resolve to the same full command and source view.
         auto id = std::to_wstring(static_cast<DWORD>(t.hive)) + L":" + std::to_wstring(t.view) + L":" +
                   (exe.empty() ? lower(prog) : lower(exe) + L"|" + lower(cmd));
+        // Keep individual Open With references removable even when the parent must stay.
+        if (keepTree)
+            id += L"|parent:" + targetId(t, roots);
         Entry *e;
         if (auto i = groups.find(id); i != groups.end())
             e = &result.entries[i->second];
@@ -322,13 +328,14 @@ class Scanner
             e->extensions.insert(extension);
         if (std::find(e->targets.begin(), e->targets.end(), t) == e->targets.end())
             e->targets.push_back(t);
+        e->references[targetId(t, roots)] = lower(prog);
         protect(*e, prog);
-        if (delegated(original.view, prog) ||
-            (t.tree && lower(t.path) == lower(roots.classes + L"\\" + prog) &&
-             lower(prog).starts_with(L"applications\\") && delegatedMenus(t.hive, original.view, t.path)))
+        if (keepTree || delegated(original.view, prog))
         {
             e->unsupported = true;
-            e->reason = L"Delegated application command: inspection only / 위임 실행 등록: 조회 전용";
+            e->reason = keepTree ? L"Application key contains other or delegated menus / 다른 메뉴 또는 위임 "
+                                   L"명령을 포함한 앱 키 보존"
+                                 : L"Delegated application command / 위임 실행 등록은 조회 전용";
         }
     }
     void associations(Hive hive, DWORD view, const std::wstring &parent, const std::wstring &ext,
@@ -407,7 +414,8 @@ class Scanner
             {
                 e.kind = Kind::Modern;
                 e.unsupported = true;
-                e.reason = L"ExplorerCommand / DelegateExecute / cascading menu: inspection only / 조회 전용";
+                e.reason =
+                    L"ExplorerCommand / DelegateExecute / cascading menu: deletion unavailable / 삭제 불가";
                 if (e.command.empty())
                     e.command = !modern.empty() ? modern : delegate;
             }
@@ -436,10 +444,24 @@ class Scanner
             e.extensions = extensions;
             e.progids.insert(owner);
             e.identity = describe(t);
-            auto clsid = get({hive, view, t.path, L"", false});
-            if (clsid.empty())
-                clsid = name;
-            if (auto friendly = displayText(merged(view, L"CLSID\\" + clsid)); !friendly.empty())
+            // A GUID key can store a display label in its default value instead of a second GUID.
+            auto label = trim(get({hive, view, t.path, L"", false}));
+            auto clsid = isGuid(name) ? name : label;
+            bool ambiguous = isGuid(name) && isGuid(label) && lower(name) != lower(label);
+            if (ambiguous || !isGuid(clsid))
+            {
+                e.source = source(t);
+                e.reason = L"Unclear handler identifier / 핸들러 CLSID 확인 필요";
+                e.references[targetId(t, roots)] = label;
+                protect(e, owner);
+                result.entries.push_back(std::move(e));
+                continue;
+            }
+            e.references[targetId(t, roots)] = lower(clsid);
+            auto friendly = displayText(merged(view, L"CLSID\\" + clsid));
+            if (friendly.empty() && isGuid(name) && !isGuid(label))
+                friendly = displayText(label);
+            if (!friendly.empty())
                 e.name = friendly;
             if (isGuid(clsid) && !registered(view, L"CLSID\\" + clsid))
                 e.orphan = true;
@@ -593,14 +615,15 @@ class Scanner
                         e.kind = Kind::Modern;
                         e.unsupported = true;
                         e.packaged = true;
+                        packagedClasses.insert(lower(clsid));
                         blockSwitch(e, clsid);
                         e.identity = describe(t);
                         e.source = hive == Hive::User ? L"HKCU" : L"HKLM";
                         e.source += view == KEY_WOW64_32KEY ? L" · 32" : L" · 64";
                         e.targets.push_back(t);
                         e.command = clsid;
-                        e.reason = L"Packaged COM candidate; context-menu participation is not guaranteed. "
-                                   L"Inspection only / 패키지 COM 후보, 메뉴 여부 미확인, 조회 전용";
+                        e.reason = L"Packaged COM candidate, menu participation unknown / 패키지 COM 후보, "
+                                   L"메뉴 여부 미확인, 삭제 불가";
                         result.entries.push_back(std::move(e));
                     }
                 }
@@ -629,7 +652,14 @@ class Scanner
                 if (e.unsupported)
                     unsupportedTargets.insert(targetId(t, roots));
             }
-        std::set<std::wstring> seen;
+        // A CLSID block affects all its handlers, including protected owners in another view.
+        std::set<std::wstring> lockedSwitches;
+        for (const auto &e : result.entries)
+            if (std::any_of(e.targets.begin(), e.targets.end(),
+                            [&](const Target &t) { return protectedTargets.contains(targetId(t, roots)); }))
+                for (const auto &t : e.switches)
+                    lockedSwitches.insert(targetId(t, roots));
+        std::map<std::wstring, size_t> seen;
         std::vector<Entry> unique;
         for (auto &e : result.entries)
         {
@@ -646,6 +676,16 @@ class Scanner
                 if (unsupportedTargets.contains(targetId(t, roots)))
                     e.unsupported = true;
             }
+            if (e.protectedItem || std::any_of(e.switches.begin(), e.switches.end(), [&](const Target &t)
+                                               { return lockedSwitches.contains(targetId(t, roots)); }))
+                e.switchable = false;
+            if (e.kind == Kind::Extension && !e.switches.empty() &&
+                packagedClasses.contains(lower(e.switches.front().name)))
+            {
+                e.orphan = false;
+                e.unsupported = true;
+                e.reason = L"CLSID also registered by a package / 패키지에 등록된 CLSID, 삭제 불가";
+            }
             std::wstring key = std::to_wstring(static_cast<int>(e.kind)) + L"|" + e.command;
             for (const auto &t : e.targets)
             {
@@ -654,8 +694,17 @@ class Scanner
                 if (!source(t).ends_with(L"shared"))
                     key += L":" + std::to_wstring(t.view);
             }
-            if (!seen.insert(key).second)
+            if (auto [it, added] = seen.emplace(key, unique.size()); !added)
+            {
+                auto &other = unique[it->second];
+                if (e.orphan != other.orphan && other.status == Status::Orphan)
+                {
+                    other.orphan = false;
+                    other.status = Status::Review;
+                    other.reason = L"Registered in another registry view / 다른 레지스트리 뷰에 등록됨";
+                }
                 continue;
+            }
             if (e.protectedItem)
                 e.status = Status::Protected;
             else if (e.unsupported)
@@ -726,18 +775,23 @@ void reconcileViews(std::vector<Entry> &entries, const Roots &roots)
 {
     // A shared handler key can point to a 32-bit DLL that exists and a 64-bit DLL that does not.
     // Do not present the shared registration as a missing-file cleanup candidate.
-    std::set<std::wstring> healthy;
+    std::set<std::wstring> healthy, uncertain;
     for (const auto &e : entries)
-        if (e.status == Status::Healthy || e.status == Status::Duplicate)
-            for (const auto &t : e.targets)
+        for (const auto &t : e.targets)
+            if (e.status == Status::Healthy || e.status == Status::Duplicate)
                 healthy.insert(targetId(t, roots));
+            else if (e.status == Status::Review || e.status == Status::Protected)
+                uncertain.insert(targetId(t, roots));
     for (auto &e : entries)
         if (e.status == Status::Missing || e.status == Status::Orphan)
             for (const auto &t : e.targets)
-                if (healthy.contains(targetId(t, roots)))
+                if (auto id = targetId(t, roots); healthy.contains(id) || uncertain.contains(id))
                 {
                     e.status = Status::Review;
-                    e.reason = L"Healthy in another 32/64-bit registry view / 다른 32/64비트 뷰에서는 정상";
+                    e.reason =
+                        healthy.contains(id)
+                            ? L"Healthy in another 32/64-bit registry view / 다른 32/64비트 뷰에서는 정상"
+                            : L"Unresolved in another registry view / 다른 32/64비트 뷰에서 확인 필요";
                     break;
                 }
 }

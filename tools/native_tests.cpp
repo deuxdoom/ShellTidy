@@ -561,7 +561,8 @@ class Tests
                   readValue(target(roots.classes + L"\\*\\shellex\\ContextMenuHandlers\\Fixture")),
               "blocking a shell extension adds the CLSID to Blocked and keeps the handler registration");
         handler = named(scan(roots, cancel), L"Fixture", Kind::Extension);
-        check(handler.disabled, "a blocked shell extension is shown as disabled");
+        check(handler.disabled && handler.switches == std::vector<Target>{blocked},
+              "enabling lists only the existing user block, not an unused machine location");
         auto unblock = prepare({handler}, roots, Action::Enable);
         out = apply(unblock, cancel, roots);
         check(out.success == 1 && !readValue(blocked), "unblocking removes the CLSID from Blocked");
@@ -575,6 +576,134 @@ class Tests
         forged.items.push_back(created);
         rejects([&] { saveJournal(forged); },
                 "a created value outside the switch locations cannot be journaled");
+    }
+    void cleanupTests()
+    {
+        auto verb = roots.classes + L"\\*\\shell\\MissingTool";
+        auto app = dir + L"\\Reinstalled\\Tool.exe";
+        put(verb + L"\\command", L"", L"\"" + app + L"\" \"%1\"");
+        auto entry = named(scan(roots, cancel), L"MissingTool", Kind::Verb);
+        check(cleanupCandidate(entry), "a missing custom menu command is a cleanup candidate");
+        auto plan = prepare({entry}, roots);
+        copyExe(app);
+        rejects([&] { prepare({entry}, roots); }, "a reinstalled program invalidates a stale selection");
+        auto result = apply(plan, cancel, roots);
+        check(result.failed == 1 && !result.registryChanged && exists(entry.targets.front()),
+              "a file returning after preparation prevents deletion of its unchanged menu");
+
+        auto handlers = roots.classes + L"\\*\\shellex\\ContextMenuHandlers\\";
+        std::wstring id = L"{11000000-0000-0000-0000-000000000111}";
+        std::wstring other = L"{22000000-0000-0000-0000-000000000222}";
+        put(handlers + id, L"", L"Fixture label");
+        put(handlers + L"MovedHandler", L"", id);
+        auto s = scan(roots, cancel);
+        auto labeled = named(s, L"Fixture label", Kind::Extension);
+        check(labeled.status == Status::Orphan && labeled.switches.front().name == id,
+              "a GUID handler key with a label resolves its actual CLSID");
+        auto moved = named(s, L"MovedHandler", Kind::Extension);
+        put(handlers + L"MovedHandler", L"", other);
+        rejects([&] { prepare({moved}, roots); },
+                "a different unregistered CLSID cannot replace a selection");
+        put(roots.classes + L"\\PackagedCom\\Package\\FixturePackage\\Class\\" + id, L"", L"test");
+        auto packaged = named(scan(roots, cancel), L"Fixture label", Kind::Extension);
+        check(!cleanupCandidate(packaged) && packaged.unsupported && packaged.status == Status::Review,
+              "a packaged CLSID without a classic COM server is not a cleanup candidate");
+
+        auto owner = roots.classes + L"\\Picvium.Image.jpg";
+        put(owner + L"\\shellex\\ContextMenuHandlers\\ProtectedOwner", L"", other);
+        put(roots.classes + L"\\*\\shell\\SystemTool\\command", L"", L"%SystemRoot%\\System32\\notepad.exe");
+        s = scan(roots, cancel);
+        auto system = named(s, L"SystemTool", Kind::Verb);
+        auto locked = named(s, L"ProtectedOwner", Kind::Extension);
+        auto alias = named(s, L"MovedHandler", Kind::Extension);
+        check(system.protectedItem && !system.switchable && !eligible(system, Action::Disable),
+              "a Windows command on a non-core verb cannot be disabled");
+        check(locked.protectedItem && !locked.switchable && !alias.switchable,
+              "a default owner's handler and other aliases cannot block the shared CLSID");
+        alias.switchable = true;
+        rejects([&] { prepare({alias}, roots, Action::Disable); },
+                "a fresh scan rejects a shared protected block");
+
+        std::wstring prog = L"Applications\\MultiMenu.exe";
+        command(prog, dir + L"\\MultiMenu.exe");
+        put(roots.classes + L"\\" + prog + L"\\shell\\KeepMe\\command", L"", L"\"" + exe + L"\"");
+        ref(L".split", prog);
+        s = scan(roots, cancel);
+        Entry parent, reference;
+        for (const auto &e : s.entries)
+            if (e.kind == Kind::OpenWith && e.progids.contains(prog))
+                (e.targets.front().tree ? parent : reference) = e;
+        check(parent.unsupported && reference.targets.size() == 1 && cleanupCandidate(reference),
+              "an app with another menu keeps its parent while the Open With reference stays removable");
+        rejects([&] { prepare({parent}, roots); }, "a sibling menu is never removed through the app parent");
+        plan = prepare({reference}, roots);
+        result = apply(plan, cancel, roots);
+        check(result.success == 1 && exists(parent.targets.front()) && !exists(reference.targets.front()),
+              "removing a reference keeps the unrelated app menu");
+        restore(plan, cancel, roots);
+
+        auto listPath = roots.fileExts + L"\\.slot\\OpenWithList";
+        auto slot = target(listPath, L"A");
+        auto mru = target(listPath, L"MRUList");
+        put(listPath, L"A", L"ShellTidyTest-Old.exe");
+        put(listPath, L"b", L"ShellTidyTest-Keep.exe");
+        put(listPath, L"MRUList", L"ab");
+        auto old = find(scan(roots, cancel), L"Applications\\ShellTidyTest-Old.exe");
+        put(listPath, L"A", L"ShellTidyTest-New.exe");
+        rejects([&] { prepare({old}, roots); }, "an empty command does not identify a reused Open With slot");
+        put(listPath, L"A", L"ShellTidyTest-Old.exe");
+        writeValue(mru, {REG_SZ, {1, 2, 3}});
+        rejects([&] { prepare({old}, roots); }, "a malformed MRU string stops slot deletion before backup");
+        put(listPath, L"MRUList", L"ab");
+        plan = prepare({old}, roots);
+        result = apply(plan, cancel, roots);
+        check(result.success == 2 && !readValue(slot) && readValue(mru) == stringValue(L"b"),
+              "MRU letters match registry value names without regard to case");
+        put(listPath, L"A", L"ShellTidyTest-Replacement.exe");
+        auto restored = restore(plan, cancel, roots);
+        check(restored.conflicts == 2 && readValue(mru) == stringValue(L"b") &&
+                  readValue(slot) == stringValue(L"ShellTidyTest-Replacement.exe"),
+              "restore preserves both a reused slot and its current MRU order");
+        put(listPath, L"A", L"ShellTidyTest-Old.exe");
+        restored = restore(plan, cancel, roots);
+        check(restored.success == 1 && restored.conflicts == 0 && readValue(mru) == stringValue(L"ab"),
+              "resolving a slot conflict allows the deferred MRU restore");
+        auto second = find(scan(roots, cancel), L"Applications\\ShellTidyTest-Keep.exe");
+        auto interrupted = prepare({old, second}, roots);
+        auto interruptedRoots = roots;
+        interruptedRoots.cancelAfterSlot = &cancel;
+        result = apply(interrupted, cancel, interruptedRoots);
+        bool stopped = cancel;
+        cancel = false;
+        check(stopped && result.success == 2 && !readValue(slot) && readValue(target(listPath, L"b")) &&
+                  readValue(mru) == stringValue(L"b"),
+              "mid-operation cancellation finishes only the MRU update for an already removed slot");
+        auto saved = loadJournal(interrupted.file);
+        restored = restore(saved, cancel, roots);
+        check(restored.success == 2 && !restored.conflicts && readValue(mru) == stringValue(L"ab"),
+              "a canceled batch restores its exact slot and order from the durable backup");
+        plan = prepare({old, second}, roots);
+        put(listPath, L"b", L"ShellTidyTest-Changed.exe");
+        result = apply(plan, cancel, roots);
+        check(result.success == 2 && result.failed == 1 && readValue(mru) == stringValue(L"b") &&
+                  readValue(target(listPath, L"b")) == stringValue(L"ShellTidyTest-Changed.exe"),
+              "partial deletion preserves changed slots and their MRU letters");
+        restore(plan, cancel, roots);
+
+        std::vector<Entry> rows(5);
+        rows[0].status = Status::Missing;
+        rows[1].status = Status::Orphan;
+        rows[2].checked = rows[3].checked = true;
+        rows[2].status = rows[3].status = Status::Healthy;
+        rows[4].status = Status::Review;
+        checkCandidates(rows, {0, 1, 2, 4});
+        check(rows[0].checked && rows[1].checked && !rows[2].checked && rows[3].checked && !rows[4].checked,
+              "candidate-only checking replaces visible healthy checks and leaves hidden rows alone");
+        check(actionEntries(rows, {2}, {0, 4}, Action::Delete).empty(),
+              "a stale highlight outside the filtered list cannot become an action target");
+        rows[0].targets = rows[4].targets = {slot};
+        reconcileViews(rows, roots);
+        check(rows[0].status == Status::Review, "an uncertain alternate view prevents bulk cleanup");
     }
     void runTests()
     {
@@ -829,6 +958,14 @@ class Tests
         reviewTests();
         classificationTests();
         switchTests();
+        cleanupTests();
+        for (UINT dpi : {96, 120, 144, 192})
+            for (bool english : {false, true})
+            {
+                auto label = std::string(english ? "English" : "Korean") + " list at " + std::to_string(dpi) +
+                             " DPI: filter, action scope, scan reset, no control overlaps";
+                check(testListWindow(english, dpi), label.c_str());
+            }
         cancel = true;
         auto stopped = scan(roots, cancel);
         cancel = false;

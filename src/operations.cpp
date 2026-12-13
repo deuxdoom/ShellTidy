@@ -262,6 +262,14 @@ bool matchesBefore(const Mutation &m)
         return !v; // A switch is created only where no value exists.
     return v && m.before.size() == 1 && *v == m.before[0].value;
 }
+bool isMruList(const Mutation &m)
+{
+    return m.after && lower(m.target.name) == L"mrulist" && lower(m.target.path).ends_with(L"\\openwithlist");
+}
+bool isSlot(const Target &t)
+{
+    return !t.tree && t.name.size() == 1 && lower(t.path).ends_with(L"\\openwithlist");
+}
 void deleteTarget(const Target &t)
 {
     if (t.tree)
@@ -287,10 +295,18 @@ void deleteTarget(const Target &t)
             throw Error("RegDeleteValue", e);
     }
 }
-std::wstring entryContext(const Entry &e)
+std::wstring entryContext(const Entry &e, const std::wstring &id)
 {
-    return std::to_wstring(static_cast<int>(e.kind)) + L":" + std::to_wstring(e.command.size()) + L":" +
-           e.command + lower(e.executable);
+    // Two unregistered apps can have the same empty command, and a reinstalled file may
+    // keep its original command. Bind the decision to this reference and its observed state.
+    auto ref = e.references.find(id);
+    auto identity = ref != e.references.end()  ? ref->second
+                    : e.kind == Kind::OpenWith ? std::wstring{}
+                                               : e.identity;
+    auto status = e.status == Status::Duplicate ? Status::Healthy : e.status;
+    return std::to_wstring(static_cast<int>(e.kind)) + L":" + std::to_wstring(static_cast<int>(status)) +
+           (e.disabled ? L":off:" : L":on:") + std::to_wstring(identity.size()) + L":" + identity +
+           std::to_wstring(e.command.size()) + L":" + e.command + lower(e.executable);
 }
 using Inventory = std::map<std::wstring, std::set<std::wstring>>;
 Inventory allowedNow(const Roots &roots, const std::atomic_bool &cancel)
@@ -308,13 +324,13 @@ Inventory allowedNow(const Roots &roots, const std::atomic_bool &cancel)
             if (e.protectedItem || e.unsupported)
                 blocked.insert(id);
             else
-                out[id].insert(entryContext(e));
+                out[id].insert(entryContext(e, id));
         }
         for (const auto &t : e.switches)
         {
             auto id = targetId(t, roots);
-            if (e.switchable)
-                out[id].insert(entryContext(e));
+            if (!e.protectedItem && e.switchable)
+                out[id].insert(entryContext(e, id));
             else
                 blocked.insert(id);
         }
@@ -367,7 +383,7 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
         if (action == Action::Delete)
             continue;
         // Disabling creates the first switch; enabling removes every switch that currently exists.
-        if (!e.switchable || e.switches.empty() || e.disabled != (action == Action::Enable))
+        if (!eligible(e, action) || e.switches.empty())
             throw Error("Entry cannot be switched", ERROR_ACCESS_DENIED);
         auto chosen = action == Action::Disable ? std::vector<Target>{e.switches.front()} : e.switches;
         for (const auto &original : chosen)
@@ -375,16 +391,16 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
             auto t = canonicalTarget(original, roots);
             validate(t, roots);
             auto id = targetId(t, roots);
-            if (!allowed.contains(id) || !allowed.at(id).contains(entryContext(e)))
+            if (!allowed.contains(id) || !allowed.at(id).contains(entryContext(e, id)))
                 throw Error("Entry changed or is now locked", ERROR_RETRY);
             if (!seen.insert(id).second)
                 continue;
             auto v = readValue(t);
             if (action == Action::Disable ? v.has_value() : !v.has_value())
-                continue;
+                throw Error("Switch state changed", ERROR_RETRY);
             Mutation m;
             m.target = t;
-            m.context = entryContext(e);
+            m.context = entryContext(e, id);
             if (action == Action::Disable)
                 m.after = switchValue(t, e.name);
             else
@@ -404,13 +420,13 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
             auto t = canonicalTarget(original, roots);
             validate(t, roots);
             auto id = targetId(t, roots);
-            if (!allowed.contains(id) || !allowed.at(id).contains(entryContext(e)))
+            if (!allowed.contains(id) || !allowed.at(id).contains(entryContext(e, id)))
                 throw Error("Entry changed or is now protected", ERROR_RETRY);
             if (!seen.insert(id).second)
                 continue;
             Mutation m;
             m.target = t;
-            m.context = entryContext(e);
+            m.context = entryContext(e, id);
             if (t.tree)
             {
                 if (!exists(t))
@@ -459,13 +475,13 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
     j.items = std::move(unique);
     std::map<std::wstring, std::pair<Target, std::set<wchar_t>>> mru;
     for (const auto &m : j.items)
-        if (!m.target.tree && lower(m.target.path).ends_with(L"\\openwithlist") && m.target.name.size() == 1)
+        if (isSlot(m.target))
         {
             auto t = m.target;
             t.name = L"MRUList";
             auto &pair = mru[targetId(t, roots)];
             pair.first = t;
-            pair.second.insert(m.target.name[0]);
+            pair.second.insert(lower(m.target.name)[0]);
         }
     for (const auto &[id, pair] : mru)
     {
@@ -473,11 +489,11 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
         if (!v)
             continue;
         auto old = textValue(*v);
-        if (v->type != REG_SZ && v->type != REG_EXPAND_SZ)
-            throw Error("Invalid MRUList type", ERROR_INVALID_DATA);
+        if ((v->type != REG_SZ && v->type != REG_EXPAND_SZ) || *v != stringValue(old, v->type))
+            throw Error("Invalid MRUList", ERROR_INVALID_DATA);
         std::wstring s;
         for (auto c : old)
-            if (!pair.second.contains(c))
+            if (!pair.second.contains(static_cast<wchar_t>(towlower(c))))
                 s += c;
         if (s == old)
             continue;
@@ -629,23 +645,25 @@ Journal loadJournal(const std::wstring &file)
 Outcome apply(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
 {
     Outcome o;
-    o.backup = j.file;
     if (cancel)
         return o;
     auto allowed = allowedNow(roots, cancel);
     for (const auto &m : j.items)
         validateSnapshot(m);
     saveJournal(j);
+    o.backup = j.file;
+    std::set<std::wstring> removedSlots;
     for (auto &m : j.items)
     {
-        if (cancel)
-            break;
+        // After cancellation, finish only the MRU bookkeeping for slots we already removed.
+        bool mru = isMruList(m);
+        if (cancel && !mru)
+            continue;
         if (m.phase != 0)
             continue;
         try
         {
             validate(m.target, roots);
-            bool mru = lower(m.target.name) == L"mrulist" && m.after.has_value();
             auto id = targetId(m.target, roots);
             if (!mru && (m.context.empty() || !allowed.contains(id) || !allowed.at(id).contains(m.context)))
                 throw Error("Entry is protected or changed", ERROR_RETRY);
@@ -660,7 +678,8 @@ Outcome apply(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
                 {
                     auto t = m.target;
                     t.name = std::wstring(1, c);
-                    if (planned.find(c) != planned.npos || readValue(t))
+                    if (planned.find(c) != planned.npos || !removedSlots.contains(targetId(t, roots)) ||
+                        readValue(t))
                         actual += c;
                 }
                 m.after = stringValue(actual, m.before[0].value.type);
@@ -669,6 +688,12 @@ Outcome apply(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
             }
             m.phase = 1;
             saveJournal(j); // No mutation occurs unless this durable write succeeds.
+            if (!matchesBefore(m))
+            {
+                m.phase = 0;
+                saveJournal(j);
+                throw Error("Registry changed during backup", ERROR_RETRY);
+            }
             if (m.after)
                 writeValue(m.target, *m.after);
             else
@@ -677,6 +702,14 @@ Outcome apply(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
             if (m.target.tree ? exists(m.target) : (m.after ? remaining != m.after : remaining.has_value()))
                 throw Error("Mutation verification failed", ERROR_WRITE_FAULT);
             m.phase = 2;
+            if (isSlot(m.target))
+            {
+                removedSlots.insert(id);
+#ifdef SHELLTIDY_SELF_TEST
+                if (roots.isolated && roots.cancelAfterSlot)
+                    *roots.cancelAfterSlot = true;
+#endif
+            }
             o.registryChanged = true;
             ++o.success;
             saveJournal(j);
@@ -707,11 +740,24 @@ Outcome restore(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
 {
     Outcome o;
     o.backup = j.file;
+    // Restore letters before the order string. Never make a replacement app occupy an old slot.
+    std::vector<Mutation *> order;
+    std::map<std::wstring, const Mutation *> slots;
     for (auto it = j.items.rbegin(); it != j.items.rend(); ++it)
+    {
+        if (isSlot(it->target))
+            slots.emplace(targetId(it->target, roots), &*it);
+        if (!isMruList(*it))
+            order.push_back(&*it);
+    }
+    for (auto &m : j.items)
+        if (isMruList(m))
+            order.push_back(&m);
+    for (auto item : order)
     {
         if (cancel)
             break;
-        auto &m = *it;
+        auto &m = *item;
         if (m.phase != 1 && m.phase != 2)
             continue;
         try
@@ -800,6 +846,32 @@ Outcome restore(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
                 } // Already present, including a failed deletion.
                 else if (m.after ? current == m.after : !current)
                 {
+                    if (isMruList(m))
+                    {
+                        auto remaining = textValue(*m.after);
+                        for (auto letter : textValue(original))
+                        {
+                            if (remaining.find(letter) != remaining.npos)
+                                continue;
+                            auto slot = m.target;
+                            slot.name.assign(1, letter);
+                            auto match = slots.find(targetId(slot, roots));
+                            if (match == slots.end() || match->second->phase != 3 ||
+                                match->second->before.size() != 1 ||
+                                readValue(slot) != match->second->before.front().value)
+                            {
+                                ++conflicts;
+                                break;
+                            }
+                        }
+                        if (conflicts)
+                        {
+                            ++o.conflicts;
+                            o.detail += describe(m.target) + L"\r\nOpen With slot conflict, MRUList kept / "
+                                                             L"앱 값 충돌로 현재 MRUList 보존\r\n";
+                            continue;
+                        }
+                    }
                     writeValue(m.target, original);
                     changed = true;
                     o.registryChanged = true;

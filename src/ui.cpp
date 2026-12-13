@@ -23,6 +23,7 @@ enum : int
     StatusFilter,
     Toolbar,
     Details,
+    Candidates,
     // Commands shared by the menu bar, toolbar, keyboard shortcuts and the row menu.
     CmdRefresh = 200,
     CmdDelete,
@@ -53,7 +54,7 @@ enum : int
     CmdBackupFirst = 1000
 };
 constexpr int Columns = 10;
-constexpr int ColumnWidths[Columns] = {200, 116, 116, 84, 300, 120, 170, 140, 96, 380};
+constexpr int ColumnWidths[Columns] = {200, 116, 116, 84, 300, 165, 170, 140, 96, 380};
 struct WorkResult
 {
     Outcome outcome;
@@ -63,7 +64,7 @@ class Window
 {
     HINSTANCE instance;
     HWND hwnd = nullptr, toolbar = nullptr, list = nullptr, search = nullptr, typeFilter = nullptr,
-         statusFilter = nullptr, details = nullptr;
+         statusFilter = nullptr, candidates = nullptr, details = nullptr;
     HFONT font = nullptr;
     HIMAGELIST rowImages = nullptr, toolImages = nullptr;
     // Windows 11 light surfaces: layered background, white content and hairline borders.
@@ -71,6 +72,12 @@ class Window
            border = CreateSolidBrush(RGB(224, 224, 224));
     UINT dpi = 96, forcedDpi = 0;
     bool english = false, busy = false, closing = false, filling = false;
+    bool searchPending = false;
+#ifdef SHELLTIDY_SELF_TEST
+    bool testing = false;
+    std::wstring testSummary;
+#endif
+    size_t candidateCount = 0;
     bool hideProtected = false, hideMicrosoft = false, showPackaged = false, showDetails = true,
          autoRestart = false;
     std::atomic_bool cancel = false;
@@ -158,13 +165,9 @@ class Window
             return 5;
         }
     }
-    static bool problem(const Entry &e)
-    {
-        return e.status == Status::Missing || e.status == Status::Orphan;
-    }
     static bool checkable(const Entry &e)
     {
-        return eligible(e, Action::Delete) || e.switchable;
+        return eligible(e, Action::Delete) || (e.switchable && !e.protectedItem);
     }
     std::wstring switchText(const Entry &e) const
     {
@@ -177,12 +180,31 @@ class Window
         auto path = e.executable.empty() ? e.command : e.executable;
         if (!path.empty())
             return path;
+        if (e.kind == Kind::Extension && !e.switches.empty())
+            return e.switches.front().name;
         if (e.orphan && !e.progids.empty())
             return std::wstring(tr(L"(등록 없음) ", L"(not registered) ")) + *e.progids.begin();
         return tr(L"해석할 수 없음", L"Unresolved");
     }
-    static std::wstring extensionText(const Entry &e)
+    std::wstring scopeText(const Entry &e) const
     {
+        if (e.kind != Kind::OpenWith && e.extensions.empty() && !e.progids.empty())
+        {
+            auto owner = lower(*e.progids.begin());
+            if (owner == L"*")
+                return tr(L"모든 파일", L"All files");
+            if (owner == L"allfilesystemobjects")
+                return tr(L"파일과 폴더", L"Files and folders");
+            if (owner == L"directory")
+                return tr(L"파일 폴더", L"Directories");
+            if (owner == L"directory\\background")
+                return tr(L"폴더 배경", L"Folder background");
+            if (owner == L"folder")
+                return tr(L"폴더", L"Folders");
+            if (owner == L"drive")
+                return tr(L"드라이브", L"Drives");
+            return *e.progids.begin();
+        }
         std::wstring s;
         size_t n = 0;
         for (const auto &x : e.extensions)
@@ -210,10 +232,10 @@ class Window
     }
     const wchar_t *columnName(int column) const
     {
-        const wchar_t *ko[] = {L"이름",   L"유형", L"상태", L"사용 여부", L"명령 / 파일 경로",
-                               L"확장자", L"설명", L"회사", L"등록 위치", L"레지스트리 키"};
+        const wchar_t *ko[] = {L"이름",          L"유형", L"상태", L"사용 여부", L"명령 / 파일 경로",
+                               L"대상 / 확장자", L"설명", L"회사", L"등록 위치", L"레지스트리 키"};
         const wchar_t *en[] = {L"Name",       L"Type",        L"Status",  L"Enabled", L"Command / file path",
-                               L"Extensions", L"Description", L"Company", L"Source",  L"Registry key"};
+                               L"Applies to", L"Description", L"Company", L"Source",  L"Registry key"};
         return english ? en[column] : ko[column];
     }
     std::wstring cell(const Entry &e, int column) const
@@ -231,7 +253,7 @@ class Window
         case 4:
             return pathText(e);
         case 5:
-            return extensionText(e);
+            return scopeText(e);
         case 6:
             return e.description;
         case 7:
@@ -257,7 +279,7 @@ class Window
         auto face = english ? L"Segoe UI" : L"Malgun Gothic";
         auto next = CreateFontW(-MulDiv(12, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                 DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
-        for (auto h : {toolbar, search, typeFilter, statusFilter, list, details})
+        for (auto h : {toolbar, search, typeFilter, statusFilter, candidates, list, details})
             if (h)
                 SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
         if (font)
@@ -312,7 +334,8 @@ class Window
         AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
         item(edit, CmdCheck, L"선택 행 체크(&K)", L"Chec&k Selected Rows");
         item(edit, CmdUncheck, L"선택 행 체크 해제(&U)", L"&Uncheck Selected Rows");
-        item(edit, CmdCheckProblems, L"문제 항목 모두 체크(&P)", L"Check All &Problem Entries");
+        item(edit, CmdCheckProblems, L"현재 목록에서 정리 후보만 체크(&P)",
+             L"Check Only Visible Cleanup &Candidates");
         item(edit, CmdUncheckAll, L"모든 체크 해제(&N)", L"Clear All Check&marks");
         AppendMenuW(edit, MF_SEPARATOR, 0, nullptr);
         item(edit, CmdSelectAll, L"모두 선택(&A)\tCtrl+A", L"Select &All\tCtrl+A");
@@ -382,6 +405,8 @@ class Window
         dpi = forcedDpi ? forcedDpi : GetDpiForWindow(hwnd);
         buildMenu();
         createToolbar();
+        candidates = control(L"BUTTON", tr(L"정리 후보만", L"Candidates only"), WS_TABSTOP | BS_AUTOCHECKBOX,
+                             Candidates);
         search = control(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, Search, WS_EX_CLIENTEDGE);
         SendMessageW(search, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(tr(L"검색 (Ctrl+F)", L"Search (Ctrl+F)")));
@@ -389,16 +414,18 @@ class Window
         for (auto s : {tr(L"모든 유형", L"All types"), tr(L"연결 프로그램", L"Open With"),
                        tr(L"우클릭 메뉴", L"Context menus")})
             SendMessageW(typeFilter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-        SendMessageW(typeFilter, CB_SETCURSEL, 0, 0);
+        SendMessageW(typeFilter, CB_SETCURSEL, 2, 0);
         statusFilter = control(WC_COMBOBOXW, L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, StatusFilter);
         for (auto s :
-             {tr(L"모든 상태", L"All statuses"), tr(L"문제 항목", L"Problems"),
+             {tr(L"모든 상태", L"All statuses"), tr(L"정리 후보", L"Candidates"),
               tr(L"경로 없음", L"File missing"), tr(L"등록 없음", L"Not registered"),
               tr(L"중복 의심", L"Possible duplicates"), tr(L"확인 필요", L"Needs review"),
               tr(L"정상", L"Healthy"), tr(L"시스템 보호", L"Protected"), tr(L"사용 안 함", L"Disabled")})
             SendMessageW(statusFilter, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
         SendMessageW(statusFilter, CB_SETCURSEL, 0, 0);
-        list = control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS, List);
+        list =
+            control(WC_LISTVIEWW, L"",
+                    WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS, List);
         ListView_SetExtendedListViewStyle(list, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT |
                                                     LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP |
                                                     LVS_EX_HEADERDRAGDROP);
@@ -418,6 +445,10 @@ class Window
         DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
         layout();
         showDetailsText();
+#ifdef SHELLTIDY_SELF_TEST
+        if (testing)
+            return;
+#endif
         startScan();
     }
     void layout()
@@ -430,19 +461,32 @@ class Window
         SIZE bar{};
         SendMessageW(toolbar, TB_GETMAXSIZE, 0, reinterpret_cast<LPARAM>(&bar));
         int buttonHeight = HIWORD(SendMessageW(toolbar, TB_GETBUTTONSIZE, 0, 0));
-        MoveWindow(statusFilter, 0, 0, px(150), px(320), FALSE);
+        int typeWidth = px(english ? 160 : 130), statusWidth = px(english ? 185 : 140);
+        int candidateWidth = px(english ? 203 : 165);
+        MoveWindow(statusFilter, 0, 0, statusWidth, px(320), FALSE);
         RECT field;
         GetWindowRect(statusFilter, &field);
         int fieldHeight = field.bottom - field.top;
         int row = std::max(buttonHeight, fieldHeight) + px(14);
         MoveWindow(toolbar, px(6), (row - buttonHeight) / 2, bar.cx, buttonHeight, TRUE);
         int x = r.right - pad, y = (row - fieldHeight) / 2;
-        MoveWindow(statusFilter, x - px(150), y, px(150), px(320), TRUE);
-        x -= px(150) + gap;
-        MoveWindow(typeFilter, x - px(130), y, px(130), px(320), TRUE);
-        x -= px(130) + gap;
-        int searchWidth = std::clamp(x - (px(6) + static_cast<int>(bar.cx) + gap * 2), px(100), px(300));
+        int left = px(6) + static_cast<int>(bar.cx) + gap * 2;
+        bool wrap = x - left < typeWidth + statusWidth + candidateWidth + gap * 3 + px(155);
+        if (wrap)
+        {
+            y = row;
+            row += fieldHeight + gap;
+            left = pad;
+        }
+        MoveWindow(statusFilter, x - statusWidth, y, statusWidth, px(320), TRUE);
+        x -= statusWidth + gap;
+        MoveWindow(typeFilter, x - typeWidth, y, typeWidth, px(320), TRUE);
+        x -= typeWidth + gap;
+        int searchWidth = std::max(px(60), x - left - candidateWidth - gap);
+        if (!wrap)
+            searchWidth = std::min(searchWidth, px(300));
         MoveWindow(search, x - searchWidth, y, searchWidth, fieldHeight, TRUE);
+        MoveWindow(candidates, x - searchWidth - gap - candidateWidth, y, candidateWidth, fieldHeight, TRUE);
         int statusHeight = px(28);
         statusFrame = {0, r.bottom - statusHeight, r.right, r.bottom};
         int bottom = statusFrame.top - px(8);
@@ -510,32 +554,33 @@ class Window
         if (busy)
             return;
         size_t missing = 0, orphan = 0, disabled = 0, checked = 0;
-        for (const auto &e : entries)
+        for (auto i : visible)
         {
+            const auto &e = entries[i];
             missing += e.status == Status::Missing;
             orphan += e.status == Status::Orphan;
             disabled += e.disabled;
             checked += e.checked;
         }
-        auto s = std::wstring(tr(L"표시 ", L"Shown ")) + number(visible.size()) + L" / " +
-                 number(entries.size()) + tr(L"     경로 없음 ", L"     Missing ") + number(missing) +
-                 tr(L"  ·  등록 없음 ", L"  ·  Not registered ") + number(orphan) +
-                 tr(L"  ·  사용 안 함 ", L"  ·  Disabled ") + number(disabled) +
+        auto hidden =
+            std::count_if(entries.begin(), entries.end(), [](const Entry &e) { return e.checked; }) - checked;
+        auto s = std::wstring(tr(L"표시 ", L"Shown ")) + number(visible.size()) +
                  tr(L"     체크 ", L"     Checked ") + number(checked);
+        if (hidden)
+            s += tr(L"  ·  숨은 체크 ", L"  ·  Hidden checks ") + number(hidden);
+        s += tr(L"     경로 없음 ", L"     Missing ") + number(missing) +
+             tr(L"  ·  등록 없음 ", L"  ·  Not registered ") + number(orphan) +
+             tr(L"  ·  사용 안 함 ", L"  ·  Disabled ") + number(disabled);
         if (warnings)
             s += tr(L"  ·  읽기 경고 ", L"  ·  Read warnings ") + number(warnings);
         setStatus(s);
     }
-    bool shown(const Entry &e, const std::wstring &q, int type, int status) const
+    static bool matchesStatus(const Entry &e, int status)
     {
-        if ((type == 1 && e.kind != Kind::OpenWith) || (type == 2 && e.kind == Kind::OpenWith))
-            return false;
         switch (status)
         {
         case 1:
-            if (!problem(e))
-                return false;
-            break;
+            return cleanupCandidate(e);
         case 2:
         case 3:
         case 4:
@@ -545,15 +590,18 @@ class Window
         {
             const Status order[] = {Status::Missing, Status::Orphan,  Status::Duplicate,
                                     Status::Review,  Status::Healthy, Status::Protected};
-            if (e.status != order[status - 2])
-                return false;
-            break;
+            return e.status == order[status - 2];
         }
         case 8:
-            if (!e.disabled)
-                return false;
-            break;
+            return e.disabled;
+        default:
+            return true;
         }
+    }
+    bool shown(const Entry &e, const std::wstring &q, int type) const
+    {
+        if ((type == 1 && e.kind != Kind::OpenWith) || (type == 2 && e.kind == Kind::OpenWith))
+            return false;
         if (hideProtected && (e.status == Status::Protected || (e.unsupported && !e.switchable)))
             return false;
         if (hideMicrosoft && lower(e.company).starts_with(L"microsoft"))
@@ -563,32 +611,44 @@ class Window
         if (q.empty())
             return true;
         std::wstring hay = e.name + L" " + e.executable + L" " + e.command + L" " + e.source + L" " +
-                           e.description + L" " + e.company;
+                           e.description + L" " + e.company + L" " + scopeText(e);
         for (const auto &x : e.extensions)
             hay += L" " + x;
         for (const auto &x : e.progids)
             hay += L" " + x;
         for (const auto &t : e.targets)
-            hay += L" " + t.path;
+            hay += L" " + t.path + L" " + t.name;
+        for (const auto &t : e.switches)
+            hay += L" " + t.name;
         return lower(hay).find(q) != std::wstring::npos;
     }
     void populate()
     {
         if (!list)
             return;
+        KillTimer(hwnd, SearchTimer);
+        searchPending = false;
         auto chosen = selectedEntries();
         std::set<size_t> keep(chosen.begin(), chosen.end());
         size_t focused = SIZE_MAX;
         if (int row = ListView_GetNextItem(list, -1, LVNI_FOCUSED);
             row >= 0 && static_cast<size_t>(row) < visible.size())
             focused = visible[row];
-        auto q = lower(getText(search));
+        auto q = lower(trim(getText(search)));
         int type = static_cast<int>(SendMessageW(typeFilter, CB_GETCURSEL, 0, 0));
         int status = static_cast<int>(SendMessageW(statusFilter, CB_GETCURSEL, 0, 0));
         visible.clear();
+        candidateCount = 0;
         for (size_t i = 0; i < entries.size(); ++i)
-            if (shown(entries[i], q, type, status))
-                visible.push_back(i);
+            if (shown(entries[i], q, type))
+            {
+                candidateCount += cleanupCandidate(entries[i]);
+                if (matchesStatus(entries[i], status))
+                    visible.push_back(i);
+            }
+        auto label = tr(L"정리 후보만 (", L"Candidates only (") + number(candidateCount) + L")";
+        SetWindowTextW(candidates, label.c_str());
+        SendMessageW(candidates, BM_SETCHECK, status == 1 ? BST_CHECKED : BST_UNCHECKED, 0);
         std::stable_sort(visible.begin(), visible.end(),
                          [&](size_t a, size_t b)
                          {
@@ -603,7 +663,7 @@ class Window
                              return sortAscending ? cmp < 0 : cmp > 0;
                          });
         filling = true;
-        ListView_SetItemCountEx(list, static_cast<int>(visible.size()), LVSICF_NOSCROLL);
+        ListView_SetItemCountEx(list, static_cast<int>(visible.size()), 0);
         ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
         for (int row = 0; row < static_cast<int>(visible.size()); ++row)
         {
@@ -613,6 +673,10 @@ class Window
                 ListView_SetItemState(list, row, LVIS_FOCUSED, LVIS_FOCUSED);
         }
         filling = false;
+        if (int row = currentRow(); row >= 0)
+            ListView_EnsureVisible(list, row, FALSE);
+        else if (!visible.empty())
+            ListView_EnsureVisible(list, 0, FALSE);
         auto header = ListView_GetHeader(list);
         for (int column = 0; column < Columns; ++column)
         {
@@ -655,6 +719,17 @@ class Window
                     CoUninitialize();
                 PostMessageW(hwnd, ScanDone, 0, reinterpret_cast<LPARAM>(r.release()));
             });
+    }
+    void replaceInventory(ScanResult result)
+    {
+        // Indexes are stable only within a scan. Never transfer a selection to a different registration.
+        filling = true;
+        ListView_SetItemCountEx(list, 0, 0);
+        visible.clear();
+        entries = std::move(result.entries);
+        warnings = result.warnings;
+        filling = false;
+        populate();
     }
     struct PopupData
     {
@@ -706,6 +781,10 @@ class Window
     void message(const std::wstring &text, bool error = false, const std::wstring &full = L"",
                  const std::wstring &title = L"", size_t maxChars = 340, size_t maxLines = 6)
     {
+#ifdef SHELLTIDY_SELF_TEST
+        if (testing)
+            return;
+#endif
         auto content = popupSummary(text, maxChars, maxLines);
         PopupData context{full.empty() ? text : full};
         TASKDIALOG_BUTTON buttons[] = {{IDOK, tr(L"확인", L"OK")}, {6001, tr(L"상세 복사", L"Copy details")}};
@@ -731,6 +810,13 @@ class Window
     }
     bool confirm(const std::wstring &title, const std::wstring &content, const std::wstring &copy)
     {
+#ifdef SHELLTIDY_SELF_TEST
+        if (testing)
+        {
+            testSummary = content;
+            return false;
+        }
+#endif
         TASKDIALOG_BUTTON buttons[] = {{IDYES, tr(L"진행", L"Continue")},
                                        {IDCANCEL, tr(L"취소", L"Cancel")},
                                        {6001, tr(L"대상 목록 복사", L"Copy targets")}};
@@ -760,19 +846,34 @@ class Window
             return e.switches.empty() ? std::vector<Target>{} : std::vector<Target>{e.switches.front()};
         return e.switches;
     }
-    void work(Action action, bool restoring = false, const std::wstring &file = {})
+    void work(Action action, bool restoring = false, const std::wstring &file = {}, bool rowsOnly = false)
     {
         if (busy)
             return;
         std::vector<Entry> selected;
-        size_t hiddenChecked = 0;
+        size_t hiddenChecked = 0, excluded = 0;
+        bool useChecks = false;
         if (!restoring)
         {
-            for (auto i : actionEntries(entries, visible, selectedEntries(), action))
-                selected.push_back(entries[i]);
-            std::set<size_t> current(visible.begin(), visible.end());
-            for (size_t i = 0; i < entries.size(); ++i)
-                hiddenChecked += entries[i].checked && !current.contains(i);
+            auto rows = selectedEntries();
+            size_t checked =
+                std::count_if(visible.begin(), visible.end(), [&](size_t i) { return entries[i].checked; });
+            useChecks = !rowsOnly && checked != 0;
+            if (rowsOnly)
+            {
+                for (auto i : rows)
+                    if (eligible(entries[i], action))
+                        selected.push_back(entries[i]);
+            }
+            else
+            {
+                for (auto i : actionEntries(entries, visible, rows, action))
+                    selected.push_back(entries[i]);
+                hiddenChecked =
+                    std::count_if(entries.begin(), entries.end(), [](const Entry &e) { return e.checked; }) -
+                    checked;
+            }
+            excluded = (useChecks ? checked : rows.size()) - selected.size();
             if (selected.empty())
             {
                 message(
@@ -789,7 +890,7 @@ class Window
         auto countTarget = [&](const Target &original)
         {
             auto t = canonicalTarget(original);
-            if (counted.insert(lower(describe(t))).second)
+            if (counted.insert(targetId(t)).second)
             {
                 ++count;
                 ++(t.hive == Hive::User ? userCount : machineCount);
@@ -816,7 +917,8 @@ class Window
             else
                 for (const auto &e : selected)
                 {
-                    locations += e.name + L"\n";
+                    locations += e.name + L"  ·  " + state(e.status) + L"  ·  " + scopeText(e) + L"\n  " +
+                                 pathText(e) + L"\n";
                     for (const auto &t : actionTargets(e, action))
                     {
                         countTarget(t);
@@ -829,10 +931,33 @@ class Window
             message(errorText(e.code), true);
             return;
         }
-        auto summary = restoring ? std::filesystem::path(file).filename().wstring() + L"\n"
-                                 : number(selected.size()) + tr(L"개 항목\n", L" entries\n");
-        summary += number(count) + tr(L"개 레지스트리 위치", L" registry locations");
-        summary += L"\nHKCU " + number(userCount) + L" · HKLM " + number(machineCount);
+        std::wstring summary;
+        if (restoring)
+            summary = popupSummary(std::filesystem::path(file).filename().wstring(), 60, 1) + L"\n";
+        else
+        {
+            summary =
+                useChecks ? tr(L"체크한 항목 ", L"Checked entries ") : tr(L"선택한 행 ", L"Selected rows ");
+            summary += number(selected.size()) + L"  ·  " + popupSummary(selected.front().name, 38, 1);
+            auto scope = scopeText(selected.front());
+            if (selected.size() == 1 && !scope.empty())
+                summary += L"  ·  " + popupSummary(scope, 24, 1);
+            if (selected.size() > 1)
+                summary += tr(L" 외 ", L" + ") + number(selected.size() - 1);
+            summary += L"\n";
+            if (selected.size() == 1)
+            {
+                auto path = pathText(selected.front());
+                if (path.size() > 68)
+                    path = path.substr(0, 20) + L"…" + path.substr(path.size() - 45);
+                summary += popupSummary(path, 68, 1) + L"\n";
+            }
+        }
+        summary += number(count) + tr(L"개 등록 위치", L" registry locations");
+        summary += L"  ·  HKCU " + number(userCount) + L"  ·  HKLM " + number(machineCount);
+        if (hiddenChecked || excluded)
+            summary += tr(L"\n제외  ·  숨은 체크 ", L"\nSkipped  ·  Hidden checks ") + number(hiddenChecked) +
+                       tr(L"  ·  작업 불가 ", L"  ·  Ineligible ") + number(excluded);
         std::wstring title, warning;
         if (restoring)
         {
@@ -842,11 +967,14 @@ class Window
         }
         else if (action == Action::Delete)
         {
-            title = tr(L"선택한 등록을 실제로 삭제할까요?", L"Permanently remove these registrations?");
-            warning = tr(L"선택한 레지스트리 등록만 삭제하며 앱 파일과 문서는 보존합니다. 삭제 전에 자동으로 "
-                         L"백업합니다.",
-                         L"Only the selected registry registrations are removed. App files and documents are "
-                         L"preserved, and a backup is saved first.");
+            title = tr(L"이 등록을 삭제할까요?", L"Remove these registrations?");
+            warning = tr(L"등록을 먼저 백업합니다. 앱 파일과 문서는 그대로 둡니다.",
+                         L"Registrations are backed up first. App files and documents are kept.");
+            size_t other = std::count_if(selected.begin(), selected.end(),
+                                         [](const Entry &e) { return !cleanupCandidate(e); });
+            if (other)
+                warning = tr(L"정리 후보가 아닌 항목도 ", L"Includes ") + number(other) +
+                          tr(L"개 포함되어 있습니다.\n", L" entries outside cleanup candidates.\n") + warning;
         }
         else
         {
@@ -854,22 +982,21 @@ class Window
                         ? tr(L"선택한 메뉴를 사용 안 함으로 바꿀까요?", L"Disable the selected menus?")
                         : tr(L"선택한 메뉴를 다시 사용할까요?", L"Enable the selected menus again?");
             warning =
-                tr(L"등록은 지우지 않고 사용 안 함 표시(LegacyDisable 값 또는 Shell Extensions\\Blocked의 "
-                   L"CLSID)만 바꿉니다. 셸 확장은 같은 CLSID를 쓰는 모든 메뉴에 함께 적용됩니다.",
-                   L"Registrations are kept; only the disable marker (a LegacyDisable value or the CLSID "
-                   L"in Shell Extensions\\Blocked) changes. A shell extension switch applies to every "
-                   L"menu that uses the same CLSID.");
+                tr(L"등록을 백업하고 차단 표시만 변경합니다.", L"Only block markers change after backup.");
+            if (std::any_of(selected.begin(), selected.end(),
+                            [](const Entry &e) { return e.kind == Kind::Extension || e.packaged; }))
+                warning += tr(L"\n같은 CLSID를 쓰는 모든 메뉴에 적용됩니다.",
+                              L"\nAll menus sharing this CLSID are affected.");
+            if (action == Action::Enable && machineCount)
+                warning += tr(L"\nHKLM 차단 해제는 모든 사용자에게 적용됩니다.",
+                              L"\nRemoving an HKLM block affects all users.");
         }
-        if (hiddenChecked)
-            warning += tr(L"\n\n목록에 보이지 않는 체크 항목 ", L"\n\n") + number(hiddenChecked) +
-                       tr(L"개는 이번 작업에서 제외합니다.",
-                          L" checked entries hidden by the current view are not included.");
         if (autoRestart)
             warning += tr(L"\n\nExplorer가 자동 재시작됩니다. 파일 복사·이동 작업 및 열린 탐색기 창이 중단될 "
                           L"수 있으니 먼저 완료해 주세요.",
                           L"\n\nExplorer will restart automatically. File copies, moves and open Explorer "
                           L"windows can be interrupted. Finish those operations first.");
-        if (!confirm(title, popupSummary(summary, 140, 3) + L"\n\n" + warning, locations))
+        if (!confirm(title, summary + L"\n\n" + warning, locations))
             return;
         if (autoRestart)
         {
@@ -917,7 +1044,11 @@ class Window
                 }
                 catch (const Error &e)
                 {
-                    result->error = errorText(e.code);
+                    result->error = e.code == ERROR_RETRY ? tr(L"검색 후 등록이나 파일 상태가 바뀌었습니다. "
+                                                               L"새로고침한 목록에서 다시 확인하세요.",
+                                                               L"The registration or file changed. Review "
+                                                               L"the refreshed list and try again.")
+                                                          : errorText(e.code);
                 }
                 catch (const std::exception &)
                 {
@@ -1050,22 +1181,29 @@ class Window
         std::wstring s = e.name + L"  |  " + kindText(e) + L"  |  " + state(e.status);
         if (!switchText(e).empty())
             s += L"  |  " + switchText(e);
+        if (e.extensions.empty() && !scopeText(e).empty())
+            s += L"  |  " + scopeText(e);
         s += L"\r\n";
-        s += tr(L"명령: ", L"Command: ") + e.command + L"\r\n";
+        if (!e.command.empty())
+            s += tr(L"명령: ", L"Command: ") + e.command + L"\r\n";
+        if (!e.reason.empty())
+            s += e.reason + L"\r\n";
         if (!e.executable.empty())
             s += tr(L"실행 파일: ", L"File: ") + e.executable + L"\r\n";
         if (!e.description.empty() || !e.company.empty())
             s += tr(L"설명: ", L"Description: ") + e.description + L"  |  " + tr(L"회사: ", L"Company: ") +
                  e.company + L"\r\n";
-        s += tr(L"확장자: ", L"Extensions: ");
-        for (const auto &ext : e.extensions)
-            s += ext + L" ";
-        s += L"\r\nProgID: ";
+        if (!e.extensions.empty())
+        {
+            s += tr(L"확장자: ", L"Extensions: ");
+            for (const auto &ext : e.extensions)
+                s += ext + L" ";
+            s += L"\r\n";
+        }
+        s += L"ProgID: ";
         for (const auto &p : e.progids)
             s += p + L" ";
         s += L"\r\n";
-        if (!e.reason.empty())
-            s += e.reason + L"\r\n";
         for (const auto &t : e.targets)
             s += describe(t) + L"\r\n";
         for (const auto &t : e.switches)
@@ -1077,12 +1215,17 @@ class Window
         if (!showDetails || !details)
             return;
         int row = currentRow();
-        SetWindowTextW(details, row >= 0
-                                    ? entryDetails(entries[visible[row]]).c_str()
-                                    : tr(L"항목을 선택하면 명령, 확장자, ProgID와 실제 레지스트리 위치를 "
-                                         L"볼 수 있습니다. 더블클릭하면 속성을 엽니다.",
-                                         L"Select an entry to see its command, extensions, ProgIDs and exact "
-                                         L"registry locations. Double-click for properties."));
+        if (row >= 0)
+            SetWindowTextW(details, entryDetails(entries[visible[row]]).c_str());
+        else
+            SetWindowTextW(
+                details,
+                tr(L"‘정리 후보만’은 경로 또는 등록이 없는 항목을 보여 줍니다. 항목을 선택해 경로와 등록 "
+                   L"위치를 확인하세요.\r\n"
+                   L"도구 모음은 보이는 체크 항목을 먼저 처리합니다. 체크가 없으면 선택한 행을 사용합니다.",
+                   L"Candidates have a missing file or registration. Select an entry to review its path and "
+                   L"registry location.\r\n"
+                   L"Toolbar actions use visible checkmarks first, or selected rows if none are checked."));
     }
     void properties()
     {
@@ -1098,8 +1241,8 @@ class Window
             text += L"\n" + std::wstring(tr(L"설명: ", L"Description: ")) + e.description.substr(0, 80);
         if (!e.company.empty())
             text += L"\n" + std::wstring(tr(L"회사: ", L"Company: ")) + e.company.substr(0, 80);
-        if (!e.extensions.empty())
-            text += L"\n" + std::wstring(tr(L"확장자: ", L"Extensions: ")) + extensionText(e);
+        if (!scopeText(e).empty())
+            text += L"\n" + std::wstring(tr(L"대상: ", L"Applies to: ")) + scopeText(e);
         text += L"\n" + std::wstring(tr(L"등록 위치: ", L"Source: ")) + e.source + L"  ·  " +
                 number(e.targets.size()) + tr(L"개 레지스트리 대상", L" registry targets");
         if (!e.reason.empty())
@@ -1274,16 +1417,23 @@ class Window
                 entries[i].checked = value;
         redraw();
     }
-    void updateMenu(HMENU m)
+    void updateMenu(HMENU m, bool rowsOnly = false)
     {
         auto rows = selectedEntries();
         auto enable = [&](int id, bool on)
         { EnableMenuItem(m, id, MF_BYCOMMAND | (on ? MF_ENABLED : MF_GRAYED)); };
         auto check = [&](int id, bool on)
         { CheckMenuItem(m, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED)); };
-        enable(CmdDelete, can(Action::Delete));
-        enable(CmdDisable, can(Action::Disable));
-        enable(CmdEnable, can(Action::Enable));
+        auto available = [&](Action action)
+        {
+            if (!rowsOnly)
+                return can(action);
+            return !busy && std::any_of(rows.begin(), rows.end(),
+                                        [&](size_t i) { return eligible(entries[i], action); });
+        };
+        enable(CmdDelete, available(Action::Delete));
+        enable(CmdDisable, available(Action::Disable));
+        enable(CmdEnable, available(Action::Enable));
         for (int id : {CmdRestoreLast, CmdRestoreFrom, CmdCleanBackups})
             enable(id, !busy);
         for (int id : {CmdCheck, CmdUncheck, CmdCopy, CmdProperties, CmdRegistry})
@@ -1291,7 +1441,8 @@ class Window
         int row = currentRow();
         enable(CmdLocation, row >= 0 && !entries[visible[row]].executable.empty());
         enable(CmdSave, !visible.empty());
-        enable(CmdCheckProblems, !visible.empty());
+        enable(CmdCheckProblems, std::any_of(visible.begin(), visible.end(),
+                                             [&](size_t i) { return cleanupCandidate(entries[i]); }));
         check(CmdHideProtected, hideProtected);
         check(CmdHideMicrosoft, hideMicrosoft);
         check(CmdShowPackaged, showPackaged);
@@ -1300,6 +1451,8 @@ class Window
     }
     void rowMenu(LPARAM position)
     {
+        if (searchPending)
+            populate();
         int row = currentRow();
         if (row < 0)
             return;
@@ -1316,9 +1469,9 @@ class Window
             throw Error("Create list menu");
         auto item = [&](int id, const wchar_t *ko, const wchar_t *en)
         { AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(id), tr(ko, en)); };
-        item(CmdDelete, L"삭제\tDel", L"Delete\tDel");
-        item(CmdDisable, L"사용 안 함\tF7", L"Disable\tF7");
-        item(CmdEnable, L"사용\tF8", L"Enable\tF8");
+        item(CmdDelete, L"선택 행 삭제", L"Delete selected rows");
+        item(CmdDisable, L"선택 행 사용 안 함", L"Disable selected rows");
+        item(CmdEnable, L"선택 행 사용", L"Enable selected rows");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         item(CmdCheck, L"선택 행 체크", L"Check selected rows");
         item(CmdUncheck, L"선택 행 체크 해제", L"Uncheck selected rows");
@@ -1328,11 +1481,16 @@ class Window
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         item(CmdCopy, L"항목 정보 복사\tCtrl+C", L"Copy entry details\tCtrl+C");
         item(CmdProperties, L"속성\tAlt+Enter", L"Properties\tAlt+Enter");
-        updateMenu(menu);
-        auto choice =
-            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
+        updateMenu(menu, true);
+        auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, point.x, point.y,
+                                     0, hwnd, nullptr);
         DestroyMenu(menu);
-        if (choice)
+        if (choice == CmdDelete || choice == CmdDisable || choice == CmdEnable)
+            work(choice == CmdDelete    ? Action::Delete
+                 : choice == CmdDisable ? Action::Disable
+                                        : Action::Enable,
+                 false, {}, true);
+        else if (choice)
             command(choice);
     }
     void about()
@@ -1350,10 +1508,12 @@ class Window
             MultiByteToWideChar(CP_UTF8, 0, raw, size, value.data(), count);
             licenses += value + L"\n\n";
         }
-        message(L"ShellTidy 0.0.2\nhttps://github.com/deuxdoom/ShellTidy\n\n" + licenses);
+        message(L"ShellTidy 0.0.3\nhttps://github.com/deuxdoom/ShellTidy\n\n" + licenses);
     }
     void command(int id)
     {
+        if (searchPending)
+            populate();
         switch (id)
         {
         case CmdRefresh:
@@ -1398,9 +1558,7 @@ class Window
             checkRows(id == CmdCheck);
             break;
         case CmdCheckProblems:
-            for (auto i : visible)
-                if (problem(entries[i]) && eligible(entries[i], Action::Delete))
-                    entries[i].checked = true;
+            checkCandidates(entries, visible);
             redraw();
             break;
         case CmdUncheckAll:
@@ -1468,6 +1626,25 @@ class Window
             return false;
         }
         int id = 0;
+        if (GetFocus() == search && msg.wParam == VK_ESCAPE)
+        {
+            SetWindowTextW(search, L"");
+            populate();
+            return true;
+        }
+        if (GetFocus() == search && (msg.wParam == VK_RETURN || msg.wParam == VK_DOWN))
+        {
+            if (searchPending)
+                populate();
+            if (!visible.empty())
+            {
+                SetFocus(list);
+                if (currentRow() < 0)
+                    ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED,
+                                          LVIS_SELECTED | LVIS_FOCUSED);
+            }
+            return true;
+        }
         if (msg.wParam == VK_F5)
             id = CmdRefresh;
         else if (msg.wParam == VK_F7)
@@ -1525,6 +1702,20 @@ class Window
             return 0;
         switch (n->code)
         {
+        case LVN_GETEMPTYMARKUP:
+        {
+            auto empty = reinterpret_cast<NMLVEMPTYMARKUP *>(n);
+            empty->dwFlags = EMF_CENTERED;
+            auto text =
+                busy ? tr(L"목록을 불러오는 중…", L"Loading entries…")
+                : SendMessageW(statusFilter, CB_GETCURSEL, 0, 0) == 1
+                    ? tr(L"현재 범위에 정리 후보가 없습니다. ‘정리 후보만’을 해제해 다른 항목을 확인하세요.",
+                         L"No candidates in this view. Clear Candidates only to see other entries.")
+                    : tr(L"표시할 항목이 없습니다. 검색어나 필터를 바꿔 보세요.",
+                         L"No matching entries. Try a different search or filter.");
+            wcsncpy_s(empty->szMarkup, text, _TRUNCATE);
+            return TRUE;
+        }
         case LVN_GETDISPINFOW:
         {
             auto &item = reinterpret_cast<NMLVDISPINFOW *>(n)->item;
@@ -1604,7 +1795,7 @@ class Window
             if (d->nmcd.dwDrawStage == CDDS_ITEMPREPAINT && d->nmcd.dwItemSpec < visible.size())
             {
                 const auto &e = entries[visible[d->nmcd.dwItemSpec]];
-                if (problem(e))
+                if (cleanupCandidate(e))
                     d->clrTextBk = RGB(253, 231, 233);
                 if (e.disabled)
                     d->clrText = RGB(138, 138, 138);
@@ -1704,7 +1895,17 @@ class Window
         {
             int id = LOWORD(w);
             if (id == Search && HIWORD(w) == EN_CHANGE)
-                SetTimer(hwnd, SearchTimer, 180, nullptr); // Filter once typing pauses.
+            {
+                searchPending = true;
+                if (!SetTimer(hwnd, SearchTimer, 180, nullptr))
+                    populate();
+            }
+            else if (id == Candidates && HIWORD(w) == BN_CLICKED)
+            {
+                bool only = SendMessageW(candidates, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                SendMessageW(statusFilter, CB_SETCURSEL, only ? 1 : 0, 0);
+                populate();
+            }
             else if ((id == TypeFilter || id == StatusFilter) && HIWORD(w) == CBN_SELCHANGE)
                 populate();
             else if (id == IDOK && GetFocus() == list)
@@ -1731,11 +1932,9 @@ class Window
             std::unique_ptr<ScanResult> r(reinterpret_cast<ScanResult *>(l));
             setBusy(false);
             if (!r->canceled)
-            {
-                entries = std::move(r->entries);
-                warnings = r->warnings;
-            }
-            populate();
+                replaceInventory(std::move(*r));
+            else
+                populate();
             if (closing)
                 DestroyWindow(hwnd);
             return 0;
@@ -1754,8 +1953,12 @@ class Window
                 text = tr(L"변경 성공: ", L"Changes completed: ") + number(o.success) +
                        tr(L"\n실패: ", L"\nFailed: ") + number(o.failed) +
                        tr(L"\n복원 충돌: ", L"\nRestore conflicts: ") + number(o.conflicts);
+                if (cancel)
+                    text += tr(L"\n취소 요청 전후로 완료된 변경은 위 집계에 포함됩니다.",
+                               L"\nCounts include changes completed during cancellation.");
                 if (!o.backup.empty())
-                    text += tr(L"\n백업이 저장되었습니다.", L"\nBackup saved.");
+                    text += tr(L"\n백업  ·  ", L"\nBackup  ·  ") +
+                            std::filesystem::path(o.backup).filename().wstring();
                 if (o.failed || o.conflicts || !o.restartOK)
                     text += tr(L"\n상세 복사에서 전체 오류와 위치를 확인하세요.",
                                L"\nCopy details for full errors and locations.");
@@ -1783,6 +1986,10 @@ class Window
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+#ifdef SHELLTIDY_SELF_TEST
+            if (testing)
+                return 0;
+#endif
             PostQuitMessage(0);
             return 0;
         }
@@ -1817,6 +2024,89 @@ class Window
 
   public:
     Window(HINSTANCE i, bool en, UINT d) : instance(i), forcedDpi(d), english(en) {}
+#ifdef SHELLTIDY_SELF_TEST
+    // Exercise the real controls and notification handlers off-screen with a synthetic inventory.
+    bool testControls()
+    {
+        testing = true;
+        WNDCLASSEXW c{sizeof(c)};
+        c.lpfnWndProc = dispatch;
+        c.hInstance = instance;
+        c.lpszClassName = L"ShellTidy.TestList";
+        if (!RegisterClassExW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            return false;
+        dpi = forcedDpi;
+        HWND h = CreateWindowExW(0, c.lpszClassName, L"Test", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0,
+                                 px(1180), px(760), nullptr, nullptr, instance, this);
+        if (!h)
+            return false;
+        bool ok = true;
+        Entry stale, healthy, open, missing;
+        stale.name = L"Old preview";
+        stale.kind = Kind::Extension;
+        stale.status = Status::Orphan;
+        stale.progids.insert(L"Directory\\Background");
+        healthy.name = L"Current";
+        healthy.kind = Kind::Verb;
+        healthy.status = Status::Healthy;
+        open.kind = Kind::OpenWith;
+        open.name = L"Open";
+        open.status = Status::Missing;
+        missing.kind = Kind::Verb;
+        missing.name = L"Missing";
+        missing.status = Status::Missing;
+        replaceInventory({{healthy, stale, open, missing}});
+        ok &= visible == std::vector<size_t>{3, 1, 0} && candidateCount == 2 && !autoRestart;
+        ok &= shown(stale, tr(L"폴더 배경", L"folder background"), 2);
+        for (int width : {1000, 1180, 1560})
+        {
+            SetWindowPos(h, nullptr, 0, 0, px(width), px(650), SWP_NOZORDER | SWP_NOACTIVATE);
+            layout();
+            RECT client{};
+            GetClientRect(h, &client);
+            std::vector<RECT> controls;
+            for (auto child : {toolbar, candidates, search, typeFilter, statusFilter, list, details})
+            {
+                RECT r{}, overlap{};
+                GetWindowRect(child, &r);
+                MapWindowPoints(nullptr, h, reinterpret_cast<POINT *>(&r), 2);
+                ok &= r.left >= 0 && r.top >= 0 && r.right <= client.right && r.bottom <= client.bottom &&
+                      !IsRectEmpty(&r);
+                for (const auto &previous : controls)
+                    ok &= !IntersectRect(&overlap, &r, &previous);
+                controls.push_back(r);
+            }
+        }
+        entries[0].checked = true;
+        ListView_SetItemState(list, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        work(Action::Delete);
+        ok &= testSummary.find(L"Current") != std::wstring::npos &&
+              testSummary.find(L"Old preview") == std::wstring::npos;
+        work(Action::Delete, false, {}, true);
+        ok &= testSummary.find(L"Old preview") != std::wstring::npos &&
+              testSummary.find(L"Current") == std::wstring::npos;
+        ListView_SetItemState(list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        SendMessageW(candidates, BM_CLICK, 0, 0);
+        ok &= visible == std::vector<size_t>{3, 1} && !can(Action::Delete);
+        command(CmdCheckProblems);
+        ok &= entries[3].checked && entries[1].checked && entries[0].checked && can(Action::Delete);
+        work(Action::Delete);
+        ok &= testSummary.find(tr(L"숨은 체크 1", L"Hidden checks 1")) != std::wstring::npos &&
+              testSummary.find(L"Current") == std::wstring::npos;
+        SetWindowTextW(search, L"  current ");
+        command(CmdSelectAll); // Flush the pending filter before selecting any rows.
+        ok &= visible.empty() && !can(Action::Delete) && !searchPending;
+        SendMessageW(candidates, BM_CLICK, 0, 0);
+        ok &= visible == std::vector<size_t>{0};
+        command(CmdUncheckAll);
+        command(CmdSelectAll);
+        ok &= can(Action::Delete);
+        replaceInventory({{healthy}});
+        ok &= selectedEntries().empty() && !can(Action::Delete);
+        DestroyWindow(h);
+        return ok;
+    }
+#endif
     ~Window()
     {
         cancel = true;
@@ -1877,6 +2167,15 @@ class Window
     }
 };
 } // namespace
+#ifdef SHELLTIDY_SELF_TEST
+bool testListWindow(bool english, UINT dpi)
+{
+    INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&cc);
+    Window window(GetModuleHandleW(nullptr), english, dpi);
+    return window.testControls();
+}
+#endif
 int runUI(HINSTANCE instance, int show, bool english, UINT testDpi)
 {
     INITCOMMONCONTROLSEX cc{sizeof(cc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};

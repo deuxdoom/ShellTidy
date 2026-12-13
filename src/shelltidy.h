@@ -115,7 +115,8 @@ struct Entry
     bool switchable = false, disabled = false;
     std::set<std::wstring> extensions, progids;
     std::vector<Target> targets;
-    std::vector<Target> switches; // Disable creates switches[0]; enable removes every existing switch.
+    std::map<std::wstring, std::wstring> references; // Physical target -> referenced ProgID or CLSID.
+    std::vector<Target> switches; // When disabled, only the markers actually present at scan time.
 };
 struct Roots
 {
@@ -125,6 +126,9 @@ struct Roots
     std::wstring registeredApps = L"Software\\RegisteredApplications";
     std::wstring urlAssociations = L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations";
     std::wstring blocked = L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
+#ifdef SHELLTIDY_SELF_TEST
+    std::atomic_bool *cancelAfterSlot = nullptr;
+#endif
 };
 struct ScanResult
 {
@@ -187,6 +191,8 @@ std::wstring registryPath(const Target &t, const Roots &roots = {});
 ScanResult scan(const Roots &roots, const std::atomic_bool &cancel);
 void reconcileViews(std::vector<Entry> &entries, const Roots &roots = {});
 bool eligible(const Entry &e, Action action);
+bool cleanupCandidate(const Entry &e);
+void checkCandidates(std::vector<Entry> &entries, const std::vector<size_t> &visible);
 std::vector<size_t> actionEntries(const std::vector<Entry> &entries, const std::vector<size_t> &visible,
                                   const std::vector<size_t> &selected, Action action);
 std::wstring backupDirectory();
@@ -205,5 +211,8 @@ int elevatedWorker(const std::wstring &pipe);
 bool restartExplorer(std::wstring &detail);
 bool explorerPreflight(std::wstring &detail);
 int selfTest(const std::wstring &report);
+#ifdef SHELLTIDY_SELF_TEST
+bool testListWindow(bool english, UINT dpi);
+#endif
 int runUI(HINSTANCE instance, int show, bool english, UINT testDpi = 0);
 } // namespace st
