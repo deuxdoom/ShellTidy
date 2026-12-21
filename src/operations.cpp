@@ -170,7 +170,7 @@ void validateSnapshot(const Mutation &m)
         }
     }
 }
-void validate(const Target &t, const Roots &roots)
+void validate(const Target &t, const Roots &roots, const Value *original = nullptr)
 {
     auto p = lower(t.path), c = lower(roots.classes), f = lower(roots.fileExts);
     if ((t.view != KEY_WOW64_64KEY && t.view != KEY_WOW64_32KEY) ||
@@ -191,7 +191,7 @@ void validate(const Target &t, const Roots &roots)
                 ok = false;
         }
         else
-            ok = p.ends_with(L"\\openwithprogids") ||
+            ok = (original && autoFileReference(t, roots, *original)) || p.ends_with(L"\\openwithprogids") ||
                  (switchTarget(t) && !rel.starts_with(L"clsid\\") && !rel.starts_with(L"packagedcom\\"));
     }
     if (t.hive == Hive::User && under(p, f) && !t.tree)
@@ -206,6 +206,10 @@ void validate(const Target &t, const Roots &roots)
     }
     if (!ok)
         throw Error("Unsupported registry target", ERROR_ACCESS_DENIED);
+}
+void validate(const Mutation &m, const Roots &roots)
+{
+    validate(m.target, roots, m.before.size() == 1 && !m.after ? &m.before.front().value : nullptr);
 }
 void captureTree(const Target &target, const std::wstring &relative, Mutation &m, unsigned depth = 0,
                  size_t *captured = nullptr)
@@ -303,9 +307,16 @@ std::wstring entryContext(const Entry &e, const std::wstring &id)
     auto identity = ref != e.references.end()  ? ref->second
                     : e.kind == Kind::OpenWith ? std::wstring{}
                                                : e.identity;
+    // If the replacement default can no longer be confirmed, the fallback drops out of
+    // the scan. Reject the other references from that selection as well.
+    std::wstring mappings;
+    if (e.hasFallback)
+        for (const auto &t : e.targets)
+            if (!t.tree && t.name.empty())
+                mappings += L"ext:" + std::to_wstring(t.path.size()) + L":" + lower(t.path);
     auto status = e.status == Status::Duplicate ? Status::Healthy : e.status;
     return std::to_wstring(static_cast<int>(e.kind)) + L":" + std::to_wstring(static_cast<int>(status)) +
-           (e.disabled ? L":off:" : L":on:") + std::to_wstring(identity.size()) + L":" + identity +
+           (e.disabled ? L":off:" : L":on:") + mappings + std::to_wstring(identity.size()) + L":" + identity +
            std::to_wstring(e.command.size()) + L":" + e.command + lower(e.executable);
 }
 using Inventory = std::map<std::wstring, std::set<std::wstring>>;
@@ -418,7 +429,6 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
         for (const auto &original : e.targets)
         {
             auto t = canonicalTarget(original, roots);
-            validate(t, roots);
             auto id = targetId(t, roots);
             if (!allowed.contains(id) || !allowed.at(id).contains(entryContext(e, id)))
                 throw Error("Entry changed or is now protected", ERROR_RETRY);
@@ -440,6 +450,7 @@ Journal prepare(const std::vector<Entry> &entries, const Roots &roots, Action ac
                     throw Error("Entry disappeared", ERROR_FILE_NOT_FOUND);
                 m.before.push_back({L"", t.name, *v});
             }
+            validate(m, roots);
             validateSnapshot(m);
             captured +=
                 (m.target.path.size() + m.target.name.size() + m.context.size()) * sizeof(wchar_t) + 64;
@@ -663,7 +674,7 @@ Outcome apply(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
             continue;
         try
         {
-            validate(m.target, roots);
+            validate(m, roots);
             auto id = targetId(m.target, roots);
             if (!mru && (m.context.empty() || !allowed.contains(id) || !allowed.at(id).contains(m.context)))
                 throw Error("Entry is protected or changed", ERROR_RETRY);
@@ -763,7 +774,7 @@ Outcome restore(Journal &j, const std::atomic_bool &cancel, const Roots &roots)
         try
         {
             validateSnapshot(m);
-            validate(m.target, roots);
+            validate(m, roots);
             unsigned conflicts = 0;
             bool changed = false;
             if (m.target.tree)

@@ -42,6 +42,7 @@ enum : int
     CmdSelectAll,
     CmdCopy,
     CmdFind,
+    CmdRelated,
     CmdProperties,
     CmdRegistry,
     CmdLocation,
@@ -83,6 +84,7 @@ class Window
     std::atomic_bool cancel = false;
     std::thread worker;
     std::vector<Entry> entries;
+    std::set<std::wstring> cleanupPaths;
     std::vector<size_t> visible;
     unsigned warnings = 0;
     int sortColumn = 2;
@@ -341,6 +343,7 @@ class Window
         item(edit, CmdSelectAll, L"모두 선택(&A)\tCtrl+A", L"Select &All\tCtrl+A");
         item(edit, CmdCopy, L"항목 정보 복사(&C)\tCtrl+C", L"&Copy Entry Details\tCtrl+C");
         item(edit, CmdFind, L"찾기(&F)\tCtrl+F", L"&Find\tCtrl+F");
+        item(edit, CmdRelated, L"연결 프로그램 정리 후보 보기", L"Show related Open With candidates");
         item(view, CmdRefresh, L"새로고침(&R)\tF5", L"&Refresh\tF5");
         AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
         item(view, CmdHideProtected, L"보호 항목 숨기기(&H)", L"&Hide Protected Entries");
@@ -610,6 +613,11 @@ class Window
             return false;
         if (q.empty())
             return true;
+        // The related-entries shortcut uses a quoted full path. Do not also match a
+        // different application's arguments, registry key or similarly named executable.
+        if (q.starts_with(L"\"") && (q.ends_with(L".exe\"") || q.ends_with(L".com\"")) &&
+            q.find(L'\\') != q.npos)
+            return lower(e.executable) == q.substr(1, q.size() - 2);
         std::wstring hay = e.name + L" " + e.executable + L" " + e.command + L" " + e.source + L" " +
                            e.description + L" " + e.company + L" " + scopeText(e);
         for (const auto &x : e.extensions)
@@ -727,9 +735,31 @@ class Window
         ListView_SetItemCountEx(list, 0, 0);
         visible.clear();
         entries = std::move(result.entries);
+        cleanupPaths.clear();
+        for (const auto &e : entries)
+            if (e.kind == Kind::OpenWith && cleanupCandidate(e) && !e.executable.empty())
+                cleanupPaths.insert(lower(e.executable));
         warnings = result.warnings;
         filling = false;
         populate();
+    }
+    bool hasRelated(const Entry &e) const
+    {
+        return e.kind == Kind::Verb && e.protectedItem && cleanupPaths.contains(lower(e.executable));
+    }
+    void showRelated()
+    {
+        auto rows = selectedEntries();
+        if (busy || rows.size() != 1 || !hasRelated(entries[rows.front()]))
+            return;
+        auto query = L"\"" + entries[rows.front()].executable + L"\"";
+        SendMessageW(typeFilter, CB_SETCURSEL, 1, 0);
+        SendMessageW(statusFilter, CB_SETCURSEL, 1, 0);
+        SetWindowTextW(search, query.c_str());
+        populate();
+        SetFocus(list);
+        if (visible.size() == 1)
+            ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     struct PopupData
     {
@@ -876,6 +906,12 @@ class Window
             excluded = (useChecks ? checked : rows.size()) - selected.size();
             if (selected.empty())
             {
+                if (action == Action::Delete && !useChecks && rows.size() == 1 &&
+                    hasRelated(entries[rows.front()]))
+                {
+                    showRelated();
+                    return;
+                }
                 message(
                     tr(L"이 작업을 적용할 수 있는 항목을 체크하거나 선택하세요. 보호 항목과 조회 전용 항목은 "
                        L"제외됩니다.",
@@ -970,6 +1006,9 @@ class Window
             title = tr(L"이 등록을 삭제할까요?", L"Remove these registrations?");
             warning = tr(L"등록을 먼저 백업합니다. 앱 파일과 문서는 그대로 둡니다.",
                          L"Registrations are backed up first. App files and documents are kept.");
+            if (std::any_of(selected.begin(), selected.end(), [](const Entry &e) { return e.hasFallback; }))
+                warning += tr(L"\n확장자의 이전 연결 값도 삭제합니다. 현재 기본 앱은 유지합니다.",
+                              L"\nIncludes an old extension mapping. The current default is kept.");
             size_t other = std::count_if(selected.begin(), selected.end(),
                                          [](const Entry &e) { return !cleanupCandidate(e); });
             if (other)
@@ -1176,6 +1215,11 @@ class Window
                     tr(L"\n실패: ", L"\nFailed: ") + number(failed),
                 failed != 0);
     }
+    const wchar_t *relatedHint() const
+    {
+        return tr(L"실행 파일이 없습니다. 이 행을 우클릭해 ‘연결 프로그램 정리 후보 보기’를 선택하세요.",
+                  L"File missing. Right-click this row and choose “Show related Open With candidates”.");
+    }
     std::wstring entryDetails(const Entry &e) const
     {
         std::wstring s = e.name + L"  |  " + kindText(e) + L"  |  " + state(e.status);
@@ -1184,6 +1228,8 @@ class Window
         if (e.extensions.empty() && !scopeText(e).empty())
             s += L"  |  " + scopeText(e);
         s += L"\r\n";
+        if (hasRelated(e))
+            s += std::wstring(relatedHint()) + L"\r\n";
         if (!e.command.empty())
             s += tr(L"명령: ", L"Command: ") + e.command + L"\r\n";
         if (!e.reason.empty())
@@ -1236,6 +1282,8 @@ class Window
         auto text = std::wstring(tr(L"유형: ", L"Type: ")) + kindText(e) + L"  ·  " + state(e.status);
         if (!switchText(e).empty())
             text += L"  ·  " + switchText(e);
+        if (hasRelated(e))
+            text += L"\n" + std::wstring(relatedHint());
         text += L"\n" + std::wstring(tr(L"경로: ", L"Path: ")) + pathText(e).substr(0, 120);
         if (!e.description.empty())
             text += L"\n" + std::wstring(tr(L"설명: ", L"Description: ")) + e.description.substr(0, 80);
@@ -1432,6 +1480,7 @@ class Window
                                         [&](size_t i) { return eligible(entries[i], action); });
         };
         enable(CmdDelete, available(Action::Delete));
+        enable(CmdRelated, !busy && rows.size() == 1 && hasRelated(entries[rows.front()]));
         enable(CmdDisable, available(Action::Disable));
         enable(CmdEnable, available(Action::Enable));
         for (int id : {CmdRestoreLast, CmdRestoreFrom, CmdCleanBackups})
@@ -1469,6 +1518,11 @@ class Window
             throw Error("Create list menu");
         auto item = [&](int id, const wchar_t *ko, const wchar_t *en)
         { AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(id), tr(ko, en)); };
+        if (hasRelated(entries[visible[row]]) && ListView_GetSelectedCount(list) == 1)
+        {
+            item(CmdRelated, L"연결 프로그램 정리 후보 보기", L"Show related Open With candidates");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
         item(CmdDelete, L"선택 행 삭제", L"Delete selected rows");
         item(CmdDisable, L"선택 행 사용 안 함", L"Disable selected rows");
         item(CmdEnable, L"선택 행 사용", L"Enable selected rows");
@@ -1508,7 +1562,7 @@ class Window
             MultiByteToWideChar(CP_UTF8, 0, raw, size, value.data(), count);
             licenses += value + L"\n\n";
         }
-        message(L"ShellTidy 0.0.3\nhttps://github.com/deuxdoom/ShellTidy\n\n" + licenses);
+        message(L"ShellTidy 0.0.4\nhttps://github.com/deuxdoom/ShellTidy\n\n" + licenses);
     }
     void command(int id)
     {
@@ -1528,6 +1582,9 @@ class Window
             break;
         case CmdDelete:
             work(Action::Delete);
+            break;
+        case CmdRelated:
+            showRelated();
             break;
         case CmdDisable:
             work(Action::Disable);
@@ -2103,6 +2160,30 @@ class Window
         ok &= can(Action::Delete);
         replaceInventory({{healthy}});
         ok &= selectedEntries().empty() && !can(Action::Delete);
+        Entry locked;
+        locked.name = L"open";
+        locked.kind = Kind::Verb;
+        locked.status = Status::Protected;
+        locked.protectedItem = true;
+        locked.executable = L"F:\\Old App\\Viewer.exe";
+        open.executable = lower(locked.executable);
+        open.hasFallback = true;
+        Entry unrelated = open;
+        unrelated.executable = L"F:\\Other\\Viewer.exe";
+        unrelated.command = L"\"" + unrelated.executable + L"\" \"" + locked.executable + L"\"";
+        unrelated.checked = true;
+        SetWindowTextW(search, L"");
+        replaceInventory({{locked, open, unrelated}});
+        ListView_SetItemState(list, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ok &= visible == std::vector<size_t>{0} && !can(Action::Delete) &&
+              getText(details).find(relatedHint()) != std::wstring::npos;
+        command(CmdRelated);
+        ok &= visible == std::vector<size_t>{1} && candidateCount == 1 && can(Action::Delete) &&
+              !entries[1].checked && entries[2].checked && selectedEntries() == visible;
+        work(Action::Delete);
+        ok &=
+            testSummary.find(tr(L"확장자의 이전 연결 값", L"old extension mapping")) != std::wstring::npos &&
+            testSummary.find(unrelated.executable) == std::wstring::npos;
         DestroyWindow(h);
         return ok;
     }

@@ -6,6 +6,21 @@ ShellTidy 사용자에게 영향을 주는 주요 변경 사항을 기록합니�
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-21
+
+### 추가
+
+- 보호된 셸 메뉴 행을 우클릭하면 **연결 프로그램 정리 후보 보기**로 같은 실행 파일의 오래된 등록을 찾을 수 있습니다.
+
+### 변경
+
+- 실행 파일의 전체 경로를 큰따옴표로 감싸 검색하면 해당 경로와 일치하는 앱만 표시합니다.
+
+### 수정
+
+- Windows 11에서 과거 선택 기록 때문에 이미 삭제한 이전 기본 앱의 연결 등록을 지울 수 없던 문제를 고쳤습니다. 현재 기본 앱과 선택 기록은 유지합니다.
+- 다른 기본 앱이 확인되면 확장자에 남은 이전 앱의 `*_auto_file` 값도 연결 프로그램 참조와 함께 정리할 수 있습니다.
+
 ## [0.0.3] - 2026-12-13
 
 ### 추가
@@ -82,7 +97,8 @@ ShellTidy 사용자에게 영향을 주는 주요 변경 사항을 기록합니�
 
 - 32비트와 64비트에서 공유하는 사용자 등록을 두 번 삭제하려다 오류 1237이 발생하던 문제를 고쳤습니다.
 
-[Unreleased]: https://github.com/deuxdoom/ShellTidy/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/deuxdoom/ShellTidy/compare/v0.0.4...HEAD
+[0.0.4]: https://github.com/deuxdoom/ShellTidy/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/deuxdoom/ShellTidy/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/deuxdoom/ShellTidy/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/deuxdoom/ShellTidy/releases/tag/v0.0.1

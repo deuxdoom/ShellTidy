@@ -113,6 +113,7 @@ struct Entry
     Status status = Status::Review;
     bool protectedItem = false, unsupported = false, checked = false, orphan = false, packaged = false;
     bool switchable = false, disabled = false;
+    bool hasFallback = false; // Includes a superseded Classes\.ext default value.
     std::set<std::wstring> extensions, progids;
     std::vector<Target> targets;
     std::map<std::wstring, std::wstring> references; // Physical target -> referenced ProgID or CLSID.
@@ -128,6 +129,7 @@ struct Roots
     std::wstring blocked = L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Blocked";
 #ifdef SHELLTIDY_SELF_TEST
     std::atomic_bool *cancelAfterSlot = nullptr;
+    std::map<std::wstring, std::wstring> shellChoices;
 #endif
 };
 struct ScanResult
@@ -172,6 +174,7 @@ Value stringValue(const std::wstring &s, DWORD type = REG_SZ);
 std::wstring describe(const Target &t);
 std::wstring targetId(const Target &t, const Roots &roots = {});
 bool sharedTarget(const Target &t, const Roots &roots = {});
+bool autoFileReference(const Target &t, const Roots &roots, const Value &value);
 Target canonicalTarget(Target t, const Roots &roots = {});
 std::wstring errorText(DWORD code);
 HKEY hiveKey(Hive h);

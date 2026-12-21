@@ -501,6 +501,159 @@ class Tests
                   L"HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\Vendor\\App",
               "registry paths name the physical WOW6432Node location for non-shared 32-bit keys");
     }
+    void previousChoiceTests()
+    {
+        const std::wstring ext = L".stmd", previous = L"Applications\\RemovedViewer.exe",
+                           current = L"Applications\\NewViewer.exe", prog = L"stmd_auto_file";
+        auto files = roots.fileExts + L"\\" + ext;
+        auto list = files + L"\\OpenWithList";
+        auto legacy = target(files + L"\\UserChoice", L"ProgId");
+        auto latest = target(files + L"\\UserChoiceLatest\\ProgId", L"ProgId");
+        auto fallback = target(roots.classes + L"\\" + ext);
+        auto slot = target(list, L"h"), order = target(list, L"MRUList");
+        auto reference = target(files + L"\\OpenWithProgids", prog);
+        auto parent = target(roots.classes + L"\\" + previous, L"", true);
+        auto oldExe = dir + L"\\Removed Viewer\\RemovedViewer.exe";
+        auto otherExe = dir + L"\\Old Notes\\Notes.exe";
+        command(current, copyExe(dir + L"\\New Viewer\\NewViewer.exe"));
+        command(previous, oldExe);
+        command(prog, otherExe);
+        command(L"notes-test", otherExe);
+        put(roots.classes + L"\\notes-test", L"URL Protocol", L"");
+        put(list, L"d", L"NewViewer.exe");
+        put(list, L"h", L"RemovedViewer.exe");
+        put(list, L"MRUList", L"dh");
+        put(fallback.path, L"Content Type", L"text/plain");
+        writeValue(fallback, stringValue(prog));
+        writeValue(legacy, stringValue(previous));
+        writeValue(latest, stringValue(current));
+        ref(ext, prog);
+        auto s = scan(roots, cancel);
+        check(find(s, previous).protectedItem && !find(s, prog).hasFallback,
+              "without shell confirmation an older UserChoice and extension mapping stay locked");
+        roots.shellChoices[ext] = previous;
+        s = scan(roots, cancel);
+        check(find(s, previous).protectedItem && find(s, current).protectedItem && !find(s, prog).hasFallback,
+              "disagreement between the shell and UserChoiceLatest never unlocks either recorded choice");
+        roots.shellChoices[ext] = lower(current);
+        s = scan(roots, cancel);
+        auto old = find(s, previous), notes = find(s, prog);
+        check(cleanupCandidate(old) && old.targets.size() == 2 && old.extensions.contains(ext),
+              "a confirmed replacement unlocks only the missing previous app and its OpenWithList slot");
+        check(cleanupCandidate(notes) && notes.hasFallback && notes.targets.size() == 2,
+              "a missing auto-file association groups the old extension value and OpenWithProgids");
+        check(find(s, current).protectedItem && !eligible(find(s, current), Action::Delete),
+              "the confirmed current default remains protected");
+        for (auto &owner : {previous, prog, std::wstring(L"notes-test")})
+        {
+            auto verb = find(s, owner, Kind::Verb);
+            check(verb.protectedItem && !verb.switchable && !eligible(verb, Action::Delete),
+                  "the underlying open verb remains locked, including unrelated URL commands");
+        }
+        auto j = prepare({old, notes}, roots);
+        auto out = apply(j, cancel, roots);
+        check(out.success == 5 && !out.failed && !exists(parent) && !exists(slot) && !exists(fallback) &&
+                  !exists(reference) && readValue(order) == stringValue(L"d"),
+              "two missing apps delete four user registrations and update only the removed MRU letter");
+        check(readValue(legacy) == stringValue(previous) && readValue(latest) == stringValue(current) &&
+                  readValue(target(list, L"d")) == stringValue(L"NewViewer.exe") &&
+                  exists(target(roots.classes + L"\\" + current + L"\\shell\\open\\command")) &&
+                  exists(target(roots.classes + L"\\" + prog + L"\\shell\\open\\command")) &&
+                  exists(target(roots.classes + L"\\notes-test\\shell\\open\\command")) &&
+                  readValue(target(fallback.path, L"Content Type")) == stringValue(L"text/plain"),
+              "both UserChoice records, current app, shared commands and extension siblings are preserved");
+        s = scan(roots, cancel);
+        check(std::none_of(s.entries.begin(), s.entries.end(),
+                           [&](const Entry &e)
+                           {
+                               return e.kind == Kind::OpenWith &&
+                                      (e.progids.contains(previous) || e.progids.contains(prog));
+                           }),
+              "a rescan no longer lists either removed Open With registration");
+        auto disk = loadJournal(j.file);
+        writeValue(fallback, stringValue(L"Later.Editor"));
+        auto restored = restore(disk, cancel, roots);
+        check(restored.conflicts == 1 && !restored.failed &&
+                  readValue(fallback) == stringValue(L"Later.Editor") && exists(parent) &&
+                  readValue(slot) == stringValue(L"RemovedViewer.exe") &&
+                  readValue(order) == stringValue(L"dh") && readValue(reference) == Value{},
+              "disk restore preserves a newer extension mapping and recovers the slots, order and REG_NONE "
+              "reference");
+        auto key = openKey(fallback, KEY_SET_VALUE);
+        if (!key.h || RegDeleteValueW(key.h, L"") != ERROR_SUCCESS)
+            throw Error("Clean isolated extension conflict", ERROR_WRITE_FAULT);
+        disk = loadJournal(j.file);
+        restored = restore(disk, cancel, roots);
+        check(restored.success == 1 && !restored.failed && readValue(fallback) == stringValue(prog),
+              "the exact extension value can be restored after the conflict is resolved");
+
+        auto blocked = prepare({old}, roots);
+        roots.shellChoices[ext] = previous;
+        rejects([&] { prepare({old}, roots); }, "a stale selection cannot remove a newly effective default");
+        out = apply(blocked, cancel, roots);
+        check(!out.success && out.failed == 2 && exists(parent) && exists(slot) &&
+                  readValue(order) == stringValue(L"dh"),
+              "a default change after preparation blocks app deletion and MRU changes");
+        roots.shellChoices[ext] = current;
+        blocked = prepare({notes}, roots);
+        roots.shellChoices[ext] = prog;
+        out = apply(blocked, cancel, roots);
+        check(!out.success && out.failed == 2 && exists(fallback) && exists(reference),
+              "a fallback that becomes the effective default is preserved after preparation");
+        roots.shellChoices[ext] = current;
+        blocked = prepare({notes}, roots);
+        roots.shellChoices.erase(ext);
+        out = apply(blocked, cancel, roots);
+        check(!out.success && out.failed == 2 && exists(fallback) && exists(reference),
+              "losing shell confirmation blocks the whole fallback selection including its other references");
+        roots.shellChoices[ext] = current;
+        writeValue(latest, Value{REG_BINARY, {1}});
+        s = scan(roots, cancel);
+        check(find(s, previous).protectedItem && !find(s, prog).hasFallback,
+              "malformed latest choice metadata never enables either cleanup exception");
+        writeValue(latest, stringValue(current));
+        auto protocol = roots.urlAssociations + L"\\previous-test\\UserChoice";
+        put(protocol, L"ProgId", previous);
+        check(find(scan(roots, cancel), previous).protectedItem,
+              "a previous file default still used by a protocol is protected even when missing");
+        put(protocol, L"ProgId", current);
+        command(L"Alias.Default", oldExe);
+        put(roots.fileExts + L"\\.alias-test\\UserChoice", L"ProgId", L"Alias.Default");
+        check(find(scan(roots, cancel), previous).protectedItem,
+              "a different default ProgID pointing at the previous executable keeps that path protected");
+        put(roots.fileExts + L"\\.alias-test\\UserChoice", L"ProgId", current);
+
+        command(current, dir + L"\\MissingReplacement.exe");
+        s = scan(roots, cancel);
+        check(find(s, previous).protectedItem && !find(s, prog).hasFallback && find(s, current).protectedItem,
+              "an absent replacement executable does not establish a usable new default");
+        command(current, dir + L"\\New Viewer\\NewViewer.exe");
+        auto restoredTarget = target(roots.classes + L"\\.other");
+        Mutation arbitrary;
+        arbitrary.target = restoredTarget;
+        arbitrary.phase = 2;
+        arbitrary.before.push_back({L"", L"", stringValue(prog)});
+        Journal invalid{{arbitrary}, j.file};
+        check(restore(invalid, cancel, roots).failed == 1 && !exists(restoredTarget),
+              "an unrelated extension default cannot be introduced through a forged restore record");
+
+        writeValue(fallback, stringValue(L"Other.Prog"));
+        rejects([&] { prepare({notes}, roots); }, "a changed extension mapping invalidates the selection");
+        check(!autoFileReference(fallback, roots, stringValue(L"Other.Prog")) &&
+                  !autoFileReference(target(fallback.path + L"\\subkey"), roots, stringValue(prog)) &&
+                  !autoFileReference(target(fallback.path, L"Named"), roots, stringValue(prog)) &&
+                  !autoFileReference({Hive::Machine, fallback.view, fallback.path, L"", false}, roots,
+                                     stringValue(prog)),
+              "extension cleanup excludes unrelated ProgIDs, nested keys, named values and HKLM");
+        writeValue(fallback, stringValue(prog));
+        blocked = prepare({old, notes}, roots);
+        copyExe(oldExe);
+        copyExe(otherExe);
+        out = apply(blocked, cancel, roots);
+        check(!out.success && out.failed == 4 && exists(parent) && exists(slot) && exists(fallback) &&
+                  exists(reference) && find(scan(roots, cancel), previous).protectedItem,
+              "reinstalled executables stop both cleanup exceptions before a single registry write");
+    }
     void switchTests()
     {
         auto verbPath = roots.classes + L"\\*\\shell\\SwitchFixture";
@@ -957,6 +1110,7 @@ class Tests
         }
         reviewTests();
         classificationTests();
+        previousChoiceTests();
         switchTests();
         cleanupTests();
         for (UINT dpi : {96, 120, 144, 192})

@@ -29,6 +29,19 @@ Target canonicalTarget(Target t, const Roots &roots)
         t.view = KEY_WOW64_64KEY;
     return t;
 }
+// Only the unnamed, per-user ".ext" -> "ext_auto_file" value can be a stale fallback.
+// Never admit an entire extension key, a system mapping or an arbitrary replacement ProgID.
+bool autoFileReference(const Target &t, const Roots &roots, const Value &value)
+{
+    if (t.tree || t.hive != Hive::User || !t.name.empty() || t.view != KEY_WOW64_64KEY ||
+        value.type != REG_SZ || !lower(t.path).starts_with(lower(roots.classes) + L"\\."))
+        return false;
+    auto ext = t.path.substr(roots.classes.size() + 2);
+    if (ext.empty() || ext.find_first_of(L"\\/") != ext.npos || ext.find(L"..") != ext.npos)
+        return false;
+    auto prog = textValue(value);
+    return lower(prog) == lower(ext) + L"_auto_file" && value == stringValue(prog);
+}
 int compareLabels(const std::wstring &a, const std::wstring &b)
 {
     int result = CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS, a.c_str(),

@@ -34,7 +34,7 @@ jobs:
       - name: Upload executable and test report
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ShellTidy-0.0.3-win-x64
+          name: ShellTidy-0.0.4-win-x64
           path: |
             dist/ShellTidy.exe
             build/test-results.txt

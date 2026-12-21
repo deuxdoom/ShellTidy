@@ -16,6 +16,8 @@ class Scanner
     std::map<std::wstring, FileState> states;
     std::map<std::wstring, std::pair<std::wstring, std::wstring>> versions;
     std::set<std::wstring> defaults, defaultPaths, uncertain, checkedChoices, blockedUser, blockedMachine;
+    std::map<std::wstring, std::wstring> shellChoices, previousDefaults;
+    std::set<std::wstring> confirmedExtensions, previousPaths;
     std::set<std::wstring> packagedClasses;
     bool defaultsUncertain = false; // Only an unreadable association root protects every entry.
     std::wstring windows;
@@ -78,36 +80,84 @@ class Scanner
             }
         return {};
     }
-    // Windows 11 records the effective choice in UserChoiceLatest\ProgId while UserChoice can keep an
-    // older ProgID. Every recorded choice and the shell's own answer are protected together.
-    // The shell's answer is also asked for extensions without per-user choice keys: packaged apps can be
-    // the effective default there even though the class default names another ProgID.
+    std::wstring shellChoice(const std::wstring &name)
+    {
+        if (roots.isolated)
+        {
+#ifdef SHELLTIDY_SELF_TEST
+            if (auto it = roots.shellChoices.find(lower(name)); it != roots.shellChoices.end())
+                return lower(it->second);
+#endif
+            return {};
+        }
+        wchar_t prog[512]{};
+        DWORD n = 512;
+        if (AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_PROGID, name.c_str(), nullptr, prog, &n) == S_OK)
+            return lower(trim(prog));
+        return {};
+    }
+    // A missing per-user command on a local disk is required for both cleanup exceptions.
+    // An inherited command, an offline drive or an inaccessible file is insufficient.
+    std::wstring missingUserCommand(DWORD view, const std::wstring &prog)
+    {
+        auto cmd =
+            get({Hive::User, view, roots.classes + L"\\" + prog + L"\\shell\\open\\command", L"", false});
+        auto path = resolve(cmd);
+        if (path.size() < 3 || path[1] != L':' || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED ||
+            state(path) != FileState::Missing || system(path) || delegated(view, prog))
+            return {};
+        return lower(path);
+    }
+    // UserChoice can retain an older ProgID after UserChoiceLatest changes. Require agreement
+    // with the shell and a working replacement before distinguishing a superseded choice.
     void currentDefaults(DWORD view, const std::wstring &name, const std::wstring &root, bool extension)
     {
         if (!checkedChoices.insert(std::to_wstring(view) + L":" + lower(root) + L"\\" + lower(name)).second)
             return;
-        bool recorded = false;
+        auto id = lower(name);
+        if (view == KEY_WOW64_64KEY)
+            shellChoices[id] = shellChoice(name);
+        const auto &effective = shellChoices[id];
+        if (!effective.empty())
+            defaults.insert(effective);
+        std::wstring legacy;
         try
         {
-            for (const auto &key : {L"\\UserChoice", L"\\UserChoiceLatest\\ProgId"})
+            bool recorded = false;
+            auto choice = [&](const wchar_t *key) -> std::wstring
+            {
                 if (auto v = readValue({Hive::User, view, root + L"\\" + name + key, L"ProgId", false}))
                 {
                     recorded = true;
-                    auto prog = trim(textValue(*v));
-                    if (!prog.empty())
-                        defaults.insert(lower(prog));
-                    else
-                        uncertain.insert(lower(name));
+                    auto prog = lower(trim(textValue(*v)));
+                    if (prog.empty())
+                        uncertain.insert(id);
+                    return prog;
                 }
-            if (!roots.isolated && view == KEY_WOW64_64KEY)
+                return {};
+            };
+            legacy = choice(L"\\UserChoice");
+            auto latest = choice(L"\\UserChoiceLatest\\ProgId");
+            if (!latest.empty())
+                defaults.insert(latest);
+            bool confirmed = extension && !effective.empty() && !uncertain.contains(id) &&
+                             effective == (latest.empty() ? legacy : latest) &&
+                             state(resolve(command(view, effective))) == FileState::Present;
+            if (confirmed && view == KEY_WOW64_64KEY)
+                confirmedExtensions.insert(id);
+            else if (!confirmed)
+                confirmedExtensions.erase(id);
+            if (!legacy.empty())
             {
-                wchar_t prog[512]{};
-                DWORD n = 512;
-                if (SUCCEEDED(
-                        AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_PROGID, name.c_str(), nullptr, prog, &n)) &&
-                    prog[0])
+                auto oldPath = confirmed && !latest.empty() && latest != legacy
+                                   ? missingUserCommand(view, legacy)
+                                   : std::wstring{};
+                if (oldPath.empty())
+                    defaults.insert(legacy);
+                else
                 {
-                    defaults.insert(lower(prog));
+                    previousDefaults[legacy] = oldPath;
+                    previousPaths.insert(oldPath);
                 }
             }
             if (recorded || !extension)
@@ -126,7 +176,9 @@ class Scanner
         catch (const Error &)
         {
             ++result.warnings;
-            uncertain.insert(lower(name));
+            if (!legacy.empty())
+                defaults.insert(legacy);
+            uncertain.insert(id);
         }
     }
     FileState state(const std::wstring &path)
@@ -264,13 +316,28 @@ class Scanner
     void protect(Entry &e, const std::wstring &prog)
     {
         auto base = lower(std::filesystem::path(e.executable).filename().wstring());
-        if (system(e.executable) || defaults.contains(lower(prog)) ||
-            (!e.executable.empty() && defaultPaths.contains(lower(e.executable))))
+        auto path = lower(e.executable);
+        auto old = previousDefaults.find(lower(prog));
+        // Keep other verbs, machine registrations and aliases protected. A current default
+        // for any other extension or protocol always wins, even if its EXE is missing.
+        bool previous = old != previousDefaults.end() || previousPaths.contains(path);
+        bool staleReference = old != previousDefaults.end() && old->second == path &&
+                              e.kind == Kind::OpenWith && e.targets.front().hive == Hive::User;
+        if (system(e.executable) || defaults.contains(lower(prog)) || defaultPaths.contains(path))
         {
             e.protectedItem = true;
             e.reason =
                 L"Windows component or current default application / Windows 구성요소 또는 현재 기본 앱";
         }
+        else if (previous && !staleReference)
+        {
+            e.protectedItem = true;
+            e.reason = L"Previous default: only Open With entries can be removed / 이전 기본 앱의 연결 "
+                       L"프로그램 등록만 정리 가능";
+        }
+        else if (staleReference && !e.protectedItem)
+            e.reason = L"Previous default is missing. UserChoice is preserved / 이전 기본 앱의 파일 없음, "
+                       L"기본 앱 선택 기록 보존";
         if (base == L"rundll32.exe" || base == L"dllhost.exe" || base == L"explorer.exe" ||
             base == L"cmd.exe" || base == L"powershell.exe")
         {
@@ -330,6 +397,13 @@ class Scanner
             e->targets.push_back(t);
         e->references[targetId(t, roots)] = lower(prog);
         protect(*e, prog);
+        if (!t.tree && t.name.empty())
+        {
+            e->hasFallback = true;
+            if (!e->protectedItem)
+                e->reason = L"Includes an old extension mapping. The ProgID is kept / 확장자의 이전 연결 값 "
+                            L"포함, ProgID 키 보존";
+        }
         if (keepTree || delegated(original.view, prog))
         {
             e->unsupported = true;
@@ -341,6 +415,27 @@ class Scanner
     void associations(Hive hive, DWORD view, const std::wstring &parent, const std::wstring &ext,
                       bool fileExts)
     {
+        // Explorer can still offer an old auto-generated ProgID through Classes\.ext even
+        // after its OpenWithProgids entry is removed. Keep the extension and ProgID trees intact.
+        if (!fileExts && hive == Hive::User && view == KEY_WOW64_64KEY &&
+            confirmedExtensions.contains(lower(ext)) && !uncertain.contains(lower(ext)))
+        {
+            Target fallback{hive, view, parent, L"", false};
+            try
+            {
+                if (auto v = readValue(fallback); v && autoFileReference(fallback, roots, *v))
+                {
+                    auto prog = textValue(*v);
+                    if (!missingUserCommand(view, prog).empty() &&
+                        !hasOtherMenus(hive, view, roots.classes + L"\\" + prog))
+                        addOpen(fallback, prog, ext);
+                }
+            }
+            catch (const Error &)
+            {
+                ++result.warnings;
+            }
+        }
         Target p{hive, view, parent + L"\\OpenWithProgids", L"", false};
         for (const auto &[name, v] : vals(p))
             if (!name.empty())
@@ -425,6 +520,16 @@ class Scanner
                 e.protectedItem = true;
                 e.switchable = false;
                 e.reason = L"Default or core shell verb / 기본 또는 핵심 셸 동작";
+                if (lower(verb) == L"open" && hive == Hive::User && !e.executable.empty() &&
+                    state(e.executable) == FileState::Missing)
+                {
+                    if (present({hive, view, roots.classes + L"\\" + owner, L"URL Protocol", false}))
+                        e.reason = L"URL protocol command, separate from Open With / 연결 프로그램과 별개인 "
+                                   L"URL 프로토콜 열기 명령";
+                    else if (lower(owner).ends_with(L"_auto_file"))
+                        e.reason = L"ProgID command retained after Open With cleanup / 연결 프로그램 정리 "
+                                   L"후에도 보존되는 ProgID 열기 명령";
+                }
             }
             protect(e, owner);
             result.entries.push_back(std::move(e));
